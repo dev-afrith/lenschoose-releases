@@ -1,0 +1,528 @@
+import {
+  collection,
+  deleteDoc,
+  doc,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+} from 'firebase/firestore';
+import {
+  ChevronDown,
+  ListOrdered,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { useAuth } from '../context/AuthContext';
+import { useConfirm } from '../context/ConfirmationContext';
+import { db } from '../lib/firebase';
+import { type Brand, formatCurrency, sanitizeDecimalInput } from '../types/lenschoose';
+import { LensPriorityManager } from './LensPriorityManager';
+
+export function BrandManagement() {
+  const { user, brands, effectiveRole } = useAuth();
+  const { confirm, confirmAsync } = useConfirm();
+  const [search, setSearch] = useState('');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'inactive'>('all');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [showPriorityView, setShowPriorityView] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+
+  const [nameInput, setNameInput] = useState('');
+  const [baseCostInput, setBaseCostInput] = useState('');
+  const [descInput, setDescInput] = useState('');
+  const [isActiveInput, setIsActiveInput] = useState(true);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const priorityIndexById = useMemo(() => {
+    const map = new Map<string, number>();
+    brands.forEach((b, idx) => {
+      map.set(b.id, typeof b.priorityOrder === 'number' ? b.priorityOrder : idx + 1);
+    });
+    return map;
+  }, [brands]);
+
+  const filteredBrands = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return brands.filter((b) => {
+      if (filterStatus === 'active' && !b.isActive) return false;
+      if (filterStatus === 'inactive' && b.isActive) return false;
+      if (!q) return true;
+      return (
+        b.name.toLowerCase().includes(q) ||
+        b.description.toLowerCase().includes(q)
+      );
+    });
+  }, [brands, search, filterStatus]);
+
+  if (effectiveRole !== 'admin') {
+    return (
+      <div className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-xl p-8 text-sm text-[var(--lc-text-muted)]">
+        Brand management is restricted to Admin accounts.
+      </div>
+    );
+  }
+
+  if (showPriorityView) {
+    return (
+      <div className="max-w-3xl mx-auto space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <h1 className="font-display text-2xl font-bold text-[var(--lc-text)]">
+            Manage Lens Priority
+          </h1>
+          <button
+            type="button"
+            onClick={() => setShowPriorityView(false)}
+            className="px-3.5 py-2 text-xs font-semibold text-[var(--lc-text)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded-lg"
+          >
+            Back to Brands
+          </button>
+        </div>
+        <LensPriorityManager onClose={() => setShowPriorityView(false)} />
+      </div>
+    );
+  }
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const openAdd = () => {
+    setEditingId(null);
+    setNameInput('');
+    setBaseCostInput('');
+    setDescInput('');
+    setIsActiveInput(true);
+    setFormError(null);
+    setShowAddForm(true);
+  };
+
+  const openEdit = async (brand: Brand) => {
+    const ok = await confirm({
+      title: 'Edit Brand?',
+      message: 'Open this brand to modify its name, base cost, description, or status?',
+      details: [
+        { label: 'Brand', value: brand.name },
+        { label: 'Base Cost', value: formatCurrency(brand.baseCost) },
+      ],
+      confirmLabel: 'Edit',
+      icon: 'edit',
+    });
+    if (!ok) return;
+    setShowAddForm(false);
+    setEditingId(brand.id);
+    setNameInput(brand.name);
+    setBaseCostInput(String(brand.baseCost));
+    setDescInput(brand.description);
+    setIsActiveInput(brand.isActive);
+    setFormError(null);
+  };
+
+  const closeForm = async (force = false) => {
+    const hasUnsaved =
+      !force &&
+      (nameInput.trim() !== '' || baseCostInput.trim() !== '' || descInput.trim() !== '');
+    if (hasUnsaved) {
+      const ok = await confirm({
+        title: 'Discard Unsaved Changes?',
+        message: 'Are you sure you want to discard your unsaved brand changes?',
+        confirmLabel: 'Discard',
+        variant: 'danger',
+        icon: 'warning',
+      });
+      if (!ok) return;
+    }
+    setShowAddForm(false);
+    setEditingId(null);
+    setFormError(null);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+
+    const trimmedName = nameInput.trim();
+    const parsedCost = Number(baseCostInput);
+    const trimmedDesc = descInput.trim();
+
+    if (!trimmedName || trimmedName.length > 100) {
+      setFormError('Brand name is required (max 100 characters).');
+      return;
+    }
+    if (!Number.isFinite(parsedCost) || parsedCost < 0 || parsedCost > 1000000) {
+      setFormError('Base Cost must be a valid number between 0 and 1,000,000.');
+      return;
+    }
+    if (trimmedDesc.length > 300) {
+      setFormError('Description must be 300 characters or fewer.');
+      return;
+    }
+
+    await confirmAsync({
+      title: editingId ? 'Save Brand Changes?' : 'Add New Brand?',
+      message: editingId
+        ? 'Are you sure you want to save these changes to this brand?'
+        : 'Add this new lens brand to LensChoose?',
+      details: [
+        { label: 'Brand', value: trimmedName },
+        { label: 'Base Cost', value: formatCurrency(parsedCost) },
+      ],
+      confirmLabel: editingId ? 'Save Changes' : 'Create Brand',
+      icon: 'save',
+      onConfirm: async () => {
+        setSaving(true);
+        setFormError(null);
+        try {
+          if (editingId) {
+            const ref = doc(db, 'brands', editingId);
+            await updateDoc(ref, {
+              name: trimmedName,
+              baseCost: parsedCost,
+              description: trimmedDesc,
+              isActive: isActiveInput,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            const newRef = doc(collection(db, 'brands'));
+            await setDoc(newRef, {
+              name: trimmedName,
+              baseCost: parsedCost,
+              description: trimmedDesc,
+              isActive: isActiveInput,
+              priorityOrder: brands.length + 1,
+              createdBy: user.uid,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          await closeForm(true);
+        } finally {
+          setSaving(false);
+        }
+      },
+    });
+  };
+
+  const handleToggleActive = async (brand: Brand) => {
+    const nextActive = !brand.isActive;
+    await confirmAsync({
+      title: nextActive ? 'Enable Brand?' : 'Disable Brand?',
+      message: nextActive
+        ? 'Make this brand selectable in calculation dropdowns?'
+        : 'Hide this brand from new calculation dropdowns?',
+      details: [{ label: 'Brand', value: brand.name }],
+      confirmLabel: nextActive ? 'Enable' : 'Disable',
+      variant: nextActive ? 'success' : 'warning',
+      icon: 'warning',
+      onConfirm: async () => {
+        await updateDoc(doc(db, 'brands', brand.id), {
+          isActive: nextActive,
+          updatedAt: serverTimestamp(),
+        });
+      },
+    });
+  };
+
+  const handleDeleteBrand = async (brand: Brand) => {
+    await confirmAsync({
+      title: 'Delete Brand?',
+      message: 'Are you sure you want to delete this brand? This action cannot be undone.',
+      details: [
+        { label: 'Brand', value: brand.name },
+        { label: 'Base Cost', value: formatCurrency(brand.baseCost) },
+      ],
+      confirmLabel: 'Delete',
+      variant: 'danger',
+      icon: 'delete',
+      onConfirm: async () => {
+        await deleteDoc(doc(db, 'brands', brand.id));
+      },
+    });
+  };
+
+  return (
+    <div className="max-w-4xl mx-auto space-y-4">
+      <div className="space-y-3">
+        <h1 className="font-display text-2xl font-bold text-[var(--lc-text)]">
+          Brand Management
+        </h1>
+
+        <div className="grid grid-cols-2 sm:flex sm:items-center gap-2.5">
+          <button
+            type="button"
+            onClick={openAdd}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[var(--lc-accent)] hover:bg-[var(--lc-accent-hover)] rounded-xl transition-colors whitespace-nowrap"
+          >
+            <Plus className="w-4 h-4" />
+            Add Brand
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowPriorityView(true)}
+            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] border border-[var(--lc-border-strong)] rounded-xl transition-colors whitespace-nowrap"
+          >
+            <ListOrdered className="w-4 h-4" />
+            Manage Priority
+          </button>
+        </div>
+      </div>
+
+      {(showAddForm || editingId) && (
+        <form
+          onSubmit={(e) => void handleSave(e)}
+          className="bg-[var(--lc-surface)] border border-[var(--lc-border-strong)] rounded-xl p-5 space-y-4"
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="font-display text-lg font-semibold text-[var(--lc-text)]">
+              {editingId ? 'Edit Brand' : 'New Lens Brand'}
+            </h2>
+            <button
+              type="button"
+              onClick={() => void closeForm()}
+              className="p-1.5 rounded-lg text-[var(--lc-text-muted)] hover:bg-[var(--lc-hover)]"
+              aria-label="Close form"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {formError && (
+            <div className="p-3 rounded-lg bg-[var(--lc-danger-bg)] border border-[var(--lc-danger-border)] text-xs text-[var(--lc-danger-text)]">
+              {formError}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor="brand-name-input"
+                className="block text-xs font-semibold text-[var(--lc-text-muted)] mb-1.5"
+              >
+                Brand Name
+              </label>
+              <input
+                id="brand-name-input"
+                type="text"
+                maxLength={100}
+                value={nameInput}
+                onChange={(e) => setNameInput(e.target.value)}
+                placeholder="e.g. Comfort (Visipro)"
+                className="w-full h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="brand-cost-input"
+                className="block text-xs font-semibold text-[var(--lc-text-muted)] mb-1.5"
+              >
+                Base Cost (₹)
+              </label>
+              <input
+                id="brand-cost-input"
+                type="text"
+                inputMode="decimal"
+                value={baseCostInput}
+                onChange={(e) => {
+                  const clean = sanitizeDecimalInput(e.target.value);
+                  if (clean !== null) setBaseCostInput(clean);
+                }}
+                placeholder="0"
+                className="w-full h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] font-mono-tabular text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="brand-desc-input"
+              className="block text-xs font-semibold text-[var(--lc-text-muted)] mb-1.5"
+            >
+              Description
+            </label>
+            <input
+              id="brand-desc-input"
+              type="text"
+              maxLength={300}
+              value={descInput}
+              onChange={(e) => setDescInput(e.target.value)}
+              placeholder="Optional lens platform summary"
+              className="w-full h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+            />
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-sm text-[var(--lc-text)] cursor-pointer">
+            <input
+              type="checkbox"
+              checked={isActiveInput}
+              onChange={(e) => setIsActiveInput(e.target.checked)}
+              className="w-4 h-4 rounded border-[var(--lc-border-strong)] accent-[var(--lc-accent)]"
+            />
+            <span>Active in calculation dropdowns</span>
+          </label>
+
+          <div className="flex items-center justify-end gap-3 pt-2 border-t border-[var(--lc-border)]">
+            <button
+              type="button"
+              onClick={() => void closeForm()}
+              className="px-4 py-2 text-xs font-semibold text-[var(--lc-text)] bg-[var(--lc-surface-alt)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border)] rounded-lg"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="px-5 py-2 text-xs font-semibold text-white bg-[var(--lc-accent)] hover:bg-[var(--lc-accent-hover)] disabled:opacity-50 rounded-lg"
+            >
+              {saving ? 'Saving...' : editingId ? 'Save Changes' : 'Create Brand'}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Search & Filter */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-4 h-4 text-[var(--lc-text-subtle)] absolute left-3 top-1/2 -translate-y-1/2" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search brands..."
+            className="w-full h-9 pl-9 pr-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+          />
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-lg self-start">
+          {(['all', 'active', 'inactive'] as const).map((status) => (
+            <button
+              key={status}
+              type="button"
+              onClick={() => setFilterStatus(status)}
+              className={`px-3 py-1 text-xs font-medium rounded-md capitalize transition-colors ${
+                filterStatus === status
+                  ? 'bg-[var(--lc-accent)] text-white'
+                  : 'text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]'
+              }`}
+            >
+              {status}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Compact Expandable Brand List */}
+      <div className="space-y-2">
+        {filteredBrands.length === 0 ? (
+          <div className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-xl px-4 py-8 text-center text-sm text-[var(--lc-text-subtle)]">
+            No brands match your search criteria.
+          </div>
+        ) : (
+          filteredBrands.map((brand) => {
+            const expanded = Boolean(expandedIds[brand.id]);
+            const priorityNum = priorityIndexById.get(brand.id) ?? 1;
+
+            return (
+              <div
+                key={brand.id}
+                className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-xl overflow-hidden transition-colors hover:border-[var(--lc-border-strong)]"
+              >
+                <div
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={expanded}
+                  onClick={() => toggleExpand(brand.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      toggleExpand(brand.id);
+                    }
+                  }}
+                  className="px-3 py-2.5 flex items-center justify-between gap-2.5 cursor-pointer select-none"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <span className="w-9 h-9 rounded-lg bg-[var(--lc-soft-bg)] text-[var(--lc-soft-text)] border border-[var(--lc-border)] font-mono-tabular text-xs font-bold flex items-center justify-center shrink-0">
+                      #{priorityNum}
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-sm font-semibold text-[var(--lc-text)] break-words leading-snug">
+                        {brand.name}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 mt-0.5 text-xs">
+                        <span className="font-mono-tabular font-bold text-[var(--lc-text)]">
+                          {formatCurrency(brand.baseCost)}
+                        </span>
+                        <span
+                          className={`font-medium ${
+                            brand.isActive
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'text-amber-700 dark:text-amber-300'
+                          }`}
+                        >
+                          {brand.isActive ? 'Active' : 'Inactive'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span className="p-1.5 text-[var(--lc-text-muted)]">
+                      <ChevronDown
+                        className={`w-4 h-4 transition-transform duration-200 ${
+                          expanded ? 'rotate-180' : ''
+                        }`}
+                      />
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openEdit(brand);
+                      }}
+                      aria-label={`Edit ${brand.name}`}
+                      className="p-1.5 rounded-lg text-[var(--lc-accent-text)] hover:bg-[var(--lc-soft-bg)] transition-colors"
+                    >
+                      <Pencil className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleDeleteBrand(brand);
+                      }}
+                      aria-label={`Delete ${brand.name}`}
+                      className="p-1.5 rounded-lg text-rose-500 hover:bg-[var(--lc-danger-bg)] transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {expanded && (
+                  <div className="px-3.5 pb-3 pt-2 border-t border-[var(--lc-border)] bg-[var(--lc-surface-alt)]/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                    <p className="text-[var(--lc-text-muted)] leading-relaxed">
+                      {brand.description || 'No description provided.'}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleActive(brand)}
+                      className="self-start sm:self-auto px-3 py-1.5 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] font-semibold text-[var(--lc-text)] whitespace-nowrap shrink-0"
+                    >
+                      Mark as {brand.isActive ? 'Inactive' : 'Active'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </div>
+  );
+}

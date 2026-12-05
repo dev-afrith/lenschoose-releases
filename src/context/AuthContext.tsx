@@ -1,0 +1,783 @@
+import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+import {
+  getRedirectResult,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithCredential,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+  type User,
+} from 'firebase/auth';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocFromServer,
+  getDocsFromServer,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  auth,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  seedDefaultsIfAdmin,
+} from '../lib/firebase';
+import {
+  cacheBenefitImagesForOffline,
+  isOfflineAuthorizationValid,
+  loadOfflineSnapshot,
+  saveOfflineSnapshot,
+} from '../lib/offlineCache';
+import {
+  type ApprovalStatus,
+  type BenefitImage,
+  type Brand,
+  sortBrandsByPriority,
+  type UserRole,
+} from '../types/lenschoose';
+
+export type SyncStatus = 'synced' | 'syncing' | 'offline' | 'quota-limited' | 'error';
+
+interface AuthContextValue {
+  user: User | null;
+  authReady: boolean;
+  isActualAdmin: boolean;
+  approvalStatus: ApprovalStatus | null;
+  effectiveRole: UserRole;
+  previewAsUser: boolean;
+  setPreviewAsUser: (val: boolean) => void;
+  brands: Brand[];
+  activeBrands: Brand[];
+  benefits: BenefitImage[];
+  dataLoading: boolean;
+  signingIn: boolean;
+  authError: string | null;
+  syncNotice: string | null;
+  isOnline: boolean;
+  syncStatus: SyncStatus;
+  lastSyncedAt: number | null;
+  signInWithGoogle: () => Promise<void>;
+  clearAuthError: () => void;
+  retryProfileSync: () => Promise<void>;
+  refreshData: () => Promise<'synced' | 'offline'>;
+  logout: () => Promise<void>;
+  updateThemePreference: (theme: string) => Promise<void>;
+}
+
+function formatAuthError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error ?? '');
+  const code = (error as { code?: string } | null)?.code ?? '';
+  const lower = `${code} ${raw}`.toLowerCase();
+
+  if (
+    lower.includes('popup-closed-by-user') ||
+    lower.includes('cancelled-popup-request') ||
+    lower.includes('cancel') ||
+    lower.includes('12501')
+  ) {
+    return 'Sign-in was cancelled. Tap "Continue with Google" to try again.';
+  }
+  if (lower.includes('network-request-failed') || lower.includes('network error')) {
+    return 'Network error while signing in. Please check your internet connection and try again.';
+  }
+  if (lower.includes('nocredential') || lower.includes('no credential')) {
+    return 'No Google account was found on this device. Please add a Google account in device Settings and try again.';
+  }
+  if (lower.includes('unauthorized-domain')) {
+    return 'This web domain is not authorized for Google Sign-In in Firebase Console.';
+  }
+  if (lower.includes('invalid-credential') || lower.includes('developer_error')) {
+    return 'Google Sign-In configuration mismatch. Please verify Firebase OAuth and SHA-1 settings.';
+  }
+  return raw || 'Sign-in failed. Please try again.';
+}
+
+function isIOSStandalonePWA(): boolean {
+  if (typeof window === 'undefined') return false;
+  const nav = window.navigator as Navigator & { standalone?: boolean };
+  const isIOS = /iPad|iPhone|iPod/.test(nav.userAgent) || (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1);
+  const isStandalone = nav.standalone === true || window.matchMedia?.('(display-mode: standalone)').matches;
+  return Boolean(isIOS && isStandalone);
+}
+
+function isQuotaOrNetworkError(error: unknown): 'quota' | 'network' | null {
+  const msg = (error instanceof Error ? error.message : String(error ?? '')).toLowerCase();
+  const code = ((error as { code?: string } | null)?.code ?? '').toLowerCase();
+  if (code.includes('resource-exhausted') || msg.includes('resource-exhausted') || msg.includes('quota')) {
+    return 'quota';
+  }
+  if (
+    code.includes('unavailable') ||
+    msg.includes('unavailable') ||
+    msg.includes('offline') ||
+    msg.includes('network') ||
+    msg.includes('failed to fetch')
+  ) {
+    return 'network';
+  }
+  return null;
+}
+
+export const AuthContext = createContext<AuthContextValue | null>(null);
+
+export function AuthProvider({ children }: { children: React.ReactNode }) {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [isActualAdmin, setIsActualAdmin] = useState(false);
+  const [approvalStatus, setApprovalStatus] = useState<ApprovalStatus | null>(null);
+  const [previewAsUser, setPreviewAsUser] = useState(false);
+  const [brands, setBrands] = useState<Brand[]>([]);
+  const [benefits, setBenefits] = useState<BenefitImage[]>([]);
+  const [dataLoading, setDataLoading] = useState(true);
+  const [signingIn, setSigningIn] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'syncing',
+  );
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const brandsRef = React.useRef<Brand[]>([]);
+  const benefitsRef = React.useRef<BenefitImage[]>([]);
+  const retryTimerRef = React.useRef<number | null>(null);
+  const refreshInFlightRef = React.useRef<Promise<'synced' | 'offline'> | null>(null);
+
+  useEffect(() => {
+    brandsRef.current = brands;
+  }, [brands]);
+
+  useEffect(() => {
+    benefitsRef.current = benefits;
+  }, [benefits]);
+
+  useEffect(() => {
+    if (Capacitor.isNativePlatform()) return;
+    let cancelled = false;
+    void getRedirectResult(auth).catch((error) => {
+      if (!cancelled) {
+        setAuthError(formatAuthError(error));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const syncUserProfile = async (firebaseUser: User) => {
+    let adminDocExists = false;
+    if (firebaseUser.emailVerified) {
+      try {
+        const adminSnap = await getDoc(doc(db, 'admins', firebaseUser.uid));
+        adminDocExists = adminSnap.exists();
+      } catch (err) {
+        const cached = loadOfflineSnapshot(firebaseUser.uid);
+        if (cached && isOfflineAuthorizationValid(cached)) {
+          adminDocExists = cached.isActualAdmin;
+        } else if (isQuotaOrNetworkError(err)) {
+          throw err;
+        }
+      }
+    }
+
+    const adminStatus = adminDocExists;
+    setIsActualAdmin(adminStatus);
+
+    const userRef = doc(db, 'users', firebaseUser.uid);
+    let existingUser;
+    try {
+      existingUser = await getDocFromServer(userRef);
+    } catch {
+      existingUser = await getDoc(userRef);
+    }
+
+    const safeName = (firebaseUser.displayName || firebaseUser.email?.split('@')[0] || 'Optician').slice(0, 120);
+    const safeEmail = (firebaseUser.email || 'unknown@lenschoose.app').slice(0, 200);
+    const providerPhoto =
+      firebaseUser.photoURL ||
+      firebaseUser.providerData?.find((p) => Boolean(p?.photoURL))?.photoURL ||
+      '';
+
+    if (!existingUser.exists()) {
+      const initialApproval: ApprovalStatus = adminStatus ? 'approved' : 'pending';
+      await setDoc(userRef, {
+        uid: firebaseUser.uid,
+        email: safeEmail,
+        displayName: safeName,
+        photoURL: providerPhoto,
+        role: adminStatus ? 'admin' : 'user',
+        approvalStatus: initialApproval,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      setApprovalStatus(initialApproval);
+    } else {
+      const existingData = existingUser.data();
+      const currentApproval: ApprovalStatus = adminStatus
+        ? 'approved'
+        : (existingData.approvalStatus as ApprovalStatus | undefined) ?? 'approved';
+      setApprovalStatus(currentApproval);
+      const nextPhoto = providerPhoto || (typeof existingData.photoURL === 'string' ? existingData.photoURL : '');
+      const profileChanged =
+        existingData.displayName !== safeName ||
+        existingData.email !== safeEmail ||
+        (existingData.photoURL || '') !== nextPhoto;
+      if (profileChanged) {
+        await setDoc(
+          userRef,
+          {
+            displayName: safeName,
+            email: safeEmail,
+            photoURL: nextPhoto,
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true },
+        );
+      }
+    }
+
+    if (adminStatus) {
+      await seedDefaultsIfAdmin(firebaseUser.uid);
+    }
+  };
+
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
+      setAuthError(null);
+      if (!firebaseUser) {
+        setUser(null);
+        setIsActualAdmin(false);
+        setApprovalStatus(null);
+        setPreviewAsUser(false);
+        setBrands([]);
+        setBenefits([]);
+        setLastSyncedAt(null);
+        setDataLoading(false);
+        setAuthReady(true);
+        return;
+      }
+
+      setUser(firebaseUser);
+      setDataLoading(true);
+
+      // Hydrate last-known-good offline snapshot immediately while online verification runs
+      const cached = loadOfflineSnapshot(firebaseUser.uid);
+      if (cached && isOfflineAuthorizationValid(cached)) {
+        setIsActualAdmin(cached.isActualAdmin);
+        setApprovalStatus(cached.approvalStatus);
+        if (cached.brands.length > 0) setBrands(sortBrandsByPriority(cached.brands));
+        if (cached.benefits.length > 0) setBenefits(cached.benefits);
+        if (cached.lastSyncedAt > 0) setLastSyncedAt(cached.lastSyncedAt);
+      }
+
+      try {
+        setSyncStatus(navigator.onLine ? 'syncing' : 'offline');
+        await syncUserProfile(firebaseUser);
+      } catch (error) {
+        const kind = isQuotaOrNetworkError(error);
+        if (kind && cached && isOfflineAuthorizationValid(cached)) {
+          setSyncStatus(kind === 'quota' ? 'quota-limited' : 'offline');
+          setDataLoading(false);
+        } else {
+          console.error('User sync error:', error);
+          setSyncStatus('error');
+          setAuthError(error instanceof Error ? error.message : 'Unable to sync user profile.');
+        }
+      } finally {
+        setAuthReady(true);
+      }
+    });
+
+    return () => unsub();
+  }, []);
+
+  const retryProfileSync = async () => {
+    if (!auth.currentUser) return;
+    setAuthError(null);
+    await syncUserProfile(auth.currentUser);
+  };
+
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      return;
+    }
+
+    const unsubProfile = onSnapshot(
+      doc(db, 'users', user.uid),
+      (snap) => {
+        if (isActualAdmin) {
+          setApprovalStatus('approved');
+          return;
+        }
+        if (!snap.exists()) {
+          setApprovalStatus('pending');
+          return;
+        }
+        const data = snap.data();
+        const status = (data.approvalStatus as ApprovalStatus | undefined) ?? 'approved';
+        setApprovalStatus(status);
+      },
+      (error) => {
+        console.error('User profile listener error:', error);
+      },
+    );
+
+    return () => {
+      unsubProfile();
+    };
+  }, [authReady, user, isActualAdmin]);
+
+  useEffect(() => {
+    if (!authReady || !user || !user.emailVerified) {
+      return;
+    }
+
+    if (!isActualAdmin && approvalStatus !== 'approved') {
+      setBrands([]);
+      setBenefits([]);
+      setDataLoading(false);
+      return;
+    }
+
+    const brandsQuery = isActualAdmin
+      ? query(collection(db, 'brands'))
+      : query(collection(db, 'brands'), where('isActive', '==', true));
+
+    const benefitsQuery = isActualAdmin
+      ? query(collection(db, 'benefitImages'))
+      : query(collection(db, 'benefitImages'), where('isActive', '==', true));
+
+    let brandsLoaded = false;
+    let benefitsLoaded = false;
+    const persistGoodSnapshot = async (nextBrands: Brand[], nextBenefits: BenefitImage[]) => {
+      if (!user) return;
+      const now = Date.now();
+      const cachedBenefits = await cacheBenefitImagesForOffline(nextBenefits);
+      if (cachedBenefits !== nextBenefits) {
+        setBenefits(cachedBenefits);
+      }
+      saveOfflineSnapshot({
+        uid: user.uid,
+        email: user.email || '',
+        displayName: user.displayName || 'Optician',
+        photoURL: user.photoURL || '',
+        isActualAdmin,
+        approvalStatus: isActualAdmin ? 'approved' : (approvalStatus ?? 'approved'),
+        brands: nextBrands,
+        benefits: cachedBenefits,
+        lastSyncedAt: now,
+        authVerifiedAt: now,
+      });
+      setLastSyncedAt(now);
+      setSyncStatus(navigator.onLine ? 'synced' : 'offline');
+    };
+
+    const checkLoaded = () => {
+      if (brandsLoaded && benefitsLoaded) {
+        setDataLoading(false);
+      }
+    };
+
+    const unsubBrands = onSnapshot(
+      brandsQuery,
+      (snapshot) => {
+        if (snapshot.empty && brandsRef.current.length > 0 && snapshot.metadata.fromCache) {
+          brandsLoaded = true;
+          checkLoaded();
+          return;
+        }
+        const list: Brand[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            name: String(data.name ?? ''),
+            baseCost: Number(data.baseCost ?? 0),
+            description: String(data.description ?? ''),
+            isActive: Boolean(data.isActive),
+            priorityOrder:
+              typeof data.priorityOrder === 'number' && Number.isFinite(data.priorityOrder)
+                ? data.priorityOrder
+                : undefined,
+            createdBy: String(data.createdBy ?? ''),
+            createdAt: data.createdAt,
+            updatedAt: data.updatedAt,
+          };
+        });
+        const sorted = sortBrandsByPriority(list);
+        if (brandsLoaded && !snapshot.metadata.fromCache) {
+          setSyncNotice('Lens data updated in real time by Admin.');
+          setTimeout(() => setSyncNotice(null), 3500);
+        }
+        setBrands(sorted);
+        brandsLoaded = true;
+        checkLoaded();
+        if (!snapshot.metadata.fromCache && sorted.length > 0) {
+          void persistGoodSnapshot(sorted, benefitsRef.current);
+        }
+      },
+      (error) => {
+        const kind = isQuotaOrNetworkError(error);
+        if (kind || brandsRef.current.length > 0) {
+          setSyncStatus(kind === 'quota' ? 'quota-limited' : 'offline');
+          brandsLoaded = true;
+          checkLoaded();
+          return;
+        }
+        handleFirestoreError(error, OperationType.LIST, 'brands');
+      },
+    );
+
+    const unsubBenefits = onSnapshot(
+      benefitsQuery,
+      (snapshot) => {
+        if (snapshot.empty && benefitsRef.current.length > 0 && snapshot.metadata.fromCache) {
+          benefitsLoaded = true;
+          checkLoaded();
+          return;
+        }
+        const list: BenefitImage[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            category: data.category === 'design' ? 'design' : 'coating',
+            title: String(data.title ?? ''),
+            subtitle: String(data.subtitle ?? ''),
+            imageUrl: String(data.imageUrl ?? ''),
+            sortOrder: Number(data.sortOrder ?? 0),
+            isActive: Boolean(data.isActive),
+            createdBy: String(data.createdBy ?? ''),
+            createdAt: data.createdAt,
+            updatedAt: data.updatedAt,
+          };
+        });
+        list.sort((a, b) => a.sortOrder - b.sortOrder || a.title.localeCompare(b.title));
+        setBenefits(list);
+        benefitsLoaded = true;
+        checkLoaded();
+        if (!snapshot.metadata.fromCache && list.length > 0) {
+          void persistGoodSnapshot(brandsRef.current, list);
+        }
+      },
+      (error) => {
+        const kind = isQuotaOrNetworkError(error);
+        if (kind || benefitsRef.current.length > 0) {
+          setSyncStatus(kind === 'quota' ? 'quota-limited' : 'offline');
+          benefitsLoaded = true;
+          checkLoaded();
+          return;
+        }
+        handleFirestoreError(error, OperationType.LIST, 'benefitImages');
+      },
+    );
+
+    return () => {
+      unsubBrands();
+      unsubBenefits();
+    };
+  }, [authReady, user, isActualAdmin, approvalStatus]);
+
+  const clearAuthError = () => setAuthError(null);
+
+  const refreshData = async (): Promise<'synced' | 'offline'> => {
+    if (!user || !user.emailVerified) {
+      throw new Error('Sign in required to synchronize.');
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsOnline(false);
+      setSyncStatus('offline');
+      return 'offline';
+    }
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
+    }
+
+    const run = (async (): Promise<'synced' | 'offline'> => {
+      setSyncStatus('syncing');
+      try {
+        const [adminSnap, userSnap] = await Promise.all([
+          getDocFromServer(doc(db, 'admins', user.uid)).catch(() => null),
+          getDocFromServer(doc(db, 'users', user.uid)),
+        ]);
+
+        const nextIsAdmin = Boolean(adminSnap?.exists());
+        setIsActualAdmin(nextIsAdmin);
+
+        const nextApproval: ApprovalStatus = nextIsAdmin
+          ? 'approved'
+          : userSnap.exists()
+            ? ((userSnap.data().approvalStatus as ApprovalStatus | undefined) ?? 'approved')
+            : 'pending';
+        setApprovalStatus(nextApproval);
+
+        if (!nextIsAdmin && nextApproval !== 'approved') {
+          setBrands([]);
+          setBenefits([]);
+          setSyncStatus('synced');
+          return 'synced';
+        }
+
+        const brandsQuery = nextIsAdmin
+          ? query(collection(db, 'brands'))
+          : query(collection(db, 'brands'), where('isActive', '==', true));
+        const benefitsQuery = nextIsAdmin
+          ? query(collection(db, 'benefitImages'))
+          : query(collection(db, 'benefitImages'), where('isActive', '==', true));
+
+        const [brandsSnap, benefitsSnap] = await Promise.all([
+          getDocsFromServer(brandsQuery),
+          getDocsFromServer(benefitsQuery),
+        ]);
+
+        const nextBrands: Brand[] = brandsSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            name: String(data.name ?? ''),
+            baseCost: Number(data.baseCost ?? 0),
+            description: String(data.description ?? ''),
+            isActive: Boolean(data.isActive),
+            priorityOrder:
+              typeof data.priorityOrder === 'number' && Number.isFinite(data.priorityOrder)
+                ? data.priorityOrder
+                : undefined,
+            createdBy: String(data.createdBy ?? ''),
+            createdAt: data.createdAt,
+            updatedAt: data.updatedAt,
+          };
+        });
+        const sortedBrands = sortBrandsByPriority(nextBrands);
+        setBrands(sortedBrands);
+
+        const nextBenefits: BenefitImage[] = benefitsSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            category: data.category === 'design' ? 'design' : 'coating',
+            title: String(data.title ?? ''),
+            subtitle: String(data.subtitle ?? ''),
+            imageUrl: String(data.imageUrl ?? ''),
+            sortOrder: Number(data.sortOrder ?? 0),
+            isActive: Boolean(data.isActive),
+            createdBy: String(data.createdBy ?? ''),
+            createdAt: data.createdAt,
+            updatedAt: data.updatedAt,
+          };
+        });
+        nextBenefits.sort((a, b) => a.sortOrder - b.sortOrder || a.title.localeCompare(b.title));
+        const cachedBenefits = await cacheBenefitImagesForOffline(nextBenefits);
+        setBenefits(cachedBenefits);
+
+        const now = Date.now();
+        saveOfflineSnapshot({
+          uid: user.uid,
+          email: user.email || '',
+          displayName: user.displayName || 'Optician',
+          photoURL: user.photoURL || '',
+          isActualAdmin: nextIsAdmin,
+          approvalStatus: nextApproval,
+          brands: sortedBrands,
+          benefits: cachedBenefits,
+          lastSyncedAt: now,
+          authVerifiedAt: now,
+        });
+        setLastSyncedAt(now);
+        setSyncStatus('synced');
+        return 'synced';
+      } catch (err) {
+        const kind = isQuotaOrNetworkError(err);
+        if (kind === 'network' || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+          setSyncStatus('offline');
+          return 'offline';
+        }
+        setSyncStatus(kind === 'quota' ? 'quota-limited' : 'error');
+        throw err;
+      } finally {
+        refreshInFlightRef.current = null;
+      }
+    })();
+
+    refreshInFlightRef.current = run;
+    return run;
+  };
+
+  const signInWithGoogle = async () => {
+    if (signingIn) return;
+    setAuthError(null);
+    setSigningIn(true);
+    try {
+      if (Capacitor.isNativePlatform()) {
+        let result;
+        try {
+          result = await FirebaseAuthentication.signInWithGoogle({ useCredentialManager: true });
+        } catch (nativeErr) {
+          const msg = (nativeErr instanceof Error ? nativeErr.message : String(nativeErr)).toLowerCase();
+          const isCancelled = msg.includes('cancel') || msg.includes('12501');
+          const shouldFallback =
+            !isCancelled &&
+            (msg.includes('nocredential') ||
+              msg.includes('no credential') ||
+              msg.includes('getcredential') ||
+              msg.includes('credential manager'));
+          if (!shouldFallback) {
+            throw nativeErr;
+          }
+          // Fallback to legacy GoogleSignInClient on older tablets or when Credential Manager has no cached credential
+          result = await FirebaseAuthentication.signInWithGoogle({ useCredentialManager: false });
+        }
+
+        const idToken = result.credential?.idToken;
+        if (!idToken) {
+          throw new Error('Google Sign-In did not return an ID token.');
+        }
+        const credential = GoogleAuthProvider.credential(idToken);
+        await signInWithCredential(auth, credential);
+      } else if (isIOSStandalonePWA()) {
+        await signInWithRedirect(auth, googleProvider);
+      } else {
+        try {
+          await signInWithPopup(auth, googleProvider);
+        } catch (popupErr) {
+          const code = (popupErr as { code?: string } | null)?.code ?? '';
+          if (
+            code === 'auth/popup-blocked' ||
+            code === 'auth/operation-not-supported-in-this-environment'
+          ) {
+            await signInWithRedirect(auth, googleProvider);
+            return;
+          }
+          throw popupErr;
+        }
+      }
+    } catch (error) {
+      setAuthError(formatAuthError(error));
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const logout = async () => {
+    setAuthError(null);
+    setPreviewAsUser(false);
+    if (Capacitor.isNativePlatform()) {
+      try {
+        await FirebaseAuthentication.signOut();
+      } catch (error) {
+        console.warn('Native Google sign-out warning:', error);
+      }
+    }
+    await signOut(auth);
+  };
+
+  const updateThemePreference = async (newTheme: string) => {
+    if (!user) return;
+    try {
+      await setDoc(
+        doc(db, 'users', user.uid),
+        {
+          theme: newTheme,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+    } catch (error) {
+      console.error('Failed to sync theme preference:', error);
+    }
+  };
+
+  const effectiveRole: UserRole = isActualAdmin && !previewAsUser ? 'admin' : 'user';
+
+  const activeBrands = useMemo(
+    () => brands.filter((b) => b.isActive),
+    [brands],
+  );
+
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      if (auth.currentUser) {
+        setSyncStatus('syncing');
+        void retryProfileSync()
+          .then(() => refreshData())
+          .catch(() => {});
+      }
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+      setSyncStatus('offline');
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, [user, isActualAdmin, approvalStatus]);
+
+  useEffect(() => {
+    if (syncStatus !== 'quota-limited' || !isOnline || !user) return;
+    let attempt = 0;
+    const scheduleRetry = () => {
+      if (attempt >= 4) return;
+      const delayMs = Math.min(30000, 2000 * Math.pow(2, attempt));
+      attempt++;
+      retryTimerRef.current = window.setTimeout(() => {
+        void refreshData().catch(() => scheduleRetry());
+      }, delayMs);
+    };
+    scheduleRetry();
+    return () => {
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, [syncStatus, isOnline, user]);
+
+  const value: AuthContextValue = {
+    user,
+    authReady,
+    isActualAdmin,
+    approvalStatus,
+    effectiveRole,
+    previewAsUser,
+    setPreviewAsUser,
+    brands,
+    activeBrands,
+    benefits,
+    dataLoading,
+    signingIn,
+    authError,
+    syncNotice,
+    isOnline,
+    syncStatus,
+    lastSyncedAt,
+    signInWithGoogle,
+    clearAuthError,
+    retryProfileSync,
+    refreshData,
+    logout,
+    updateThemePreference,
+  };
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth(): AuthContextValue {
+  const ctx = useContext(AuthContext);
+  if (!ctx) {
+    throw new Error('useAuth must be used inside AuthProvider');
+  }
+  return ctx;
+}
