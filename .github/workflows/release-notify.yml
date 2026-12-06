@@ -1,0 +1,65 @@
+name: Notify New LensChoose Release
+
+on:
+  release:
+    types: [published]
+
+jobs:
+  notify-release:
+    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify release assets and notify devices
+        env:
+          WORKER_URL: ${{ secrets.FCM_WORKER_URL }}
+          RELEASE_TRIGGER_SECRET: ${{ secrets.RELEASE_TRIGGER_SECRET }}
+          TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${WORKER_URL}" ] || [ -z "${RELEASE_TRIGGER_SECRET}" ]; then
+            echo "Worker URL or release trigger secret not configured; skipping."
+            exit 0
+          fi
+
+          EXPECTED_VER="${TAG_NAME#v}"
+          VJSON_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG_NAME}/version.json"
+
+          # Wait up to 30s for GitHub Release assets to become publicly downloadable
+          VERSION_JSON=""
+          for i in 1 2 3 4 5 6; do
+            if VERSION_JSON=$(curl -fsSL "$VJSON_URL" 2>/dev/null); then
+              break
+            fi
+            sleep 5
+          done
+
+          if [ -z "$VERSION_JSON" ]; then
+            echo "version.json not publicly accessible for ${TAG_NAME}"
+            exit 1
+          fi
+
+          VERSION_NAME=$(echo "$VERSION_JSON" | jq -r '.versionName')
+          VERSION_CODE=$(echo "$VERSION_JSON" | jq -r '.versionCode')
+          SHA256=$(echo "$VERSION_JSON" | jq -r '.sha256')
+          APK_URL=$(echo "$VERSION_JSON" | jq -r '.apkUrl')
+
+          if [ "$VERSION_NAME" != "$EXPECTED_VER" ] || ! [[ "$VERSION_CODE" =~ ^[0-9]+$ ]] || ! [[ "$SHA256" =~ ^[a-fA-F0-9]{64}$ ]]; then
+            echo "Invalid or mismatched version.json metadata"
+            exit 1
+          fi
+
+          # Verify APK asset is publicly downloadable and matches SHA-256
+          TMP_APK="/tmp/verify-release.apk"
+          curl -fsSL "$APK_URL" -o "$TMP_APK"
+          ACTUAL_SHA=$(sha256sum "$TMP_APK" | awk '{print tolower($1)}')
+          rm -f "$TMP_APK"
+
+          if [ "$ACTUAL_SHA" != "$(echo "$SHA256" | tr '[:upper:]' '[:lower:]')" ]; then
+            echo "APK SHA-256 mismatch: expected $SHA256, got $ACTUAL_SHA"
+            exit 1
+          fi
+
+          curl -fsSL -X POST "${WORKER_URL}/release-notify" \
+            -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "{\"versionName\":\"${VERSION_NAME}\",\"versionCode\":${VERSION_CODE},\"sha256\":\"${SHA256}\",\"releaseUrl\":\"${APK_URL}\"}"
