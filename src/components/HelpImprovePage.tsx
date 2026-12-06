@@ -91,7 +91,15 @@ function generateRef(): string {
   return `LC-FB-${rand}`;
 }
 
-export function HelpImprovePage() {
+interface HelpImprovePageProps {
+  initialFeedbackId?: string | null;
+  onClearInitialFeedback?: () => void;
+}
+
+export function HelpImprovePage({
+  initialFeedbackId,
+  onClearInitialFeedback,
+}: HelpImprovePageProps = {}) {
   const { user, isOnline } = useAuth();
   const { confirm, confirmAsync } = useConfirm();
   const [category, setCategory] = useState<FeedbackCategory>('App Issue');
@@ -105,6 +113,20 @@ export function HelpImprovePage() {
 
   const draftKey = user ? `lenschoose_feedback_draft_${user.uid}` : '';
   const outboxKey = user ? `lenschoose_feedback_outbox_${user.uid}` : '';
+
+  useEffect(() => {
+    if (!initialFeedbackId || submissions.length === 0) return;
+    const match = submissions.find((s) => s.id === initialFeedbackId && s.uid === user?.uid);
+    if (!match) return;
+    setExpandedIds((prev) => ({ ...prev, [match.id]: true }));
+    window.requestAnimationFrame(() => {
+      document.getElementById(`staff-feedback-${match.id}`)?.scrollIntoView({
+        behavior: 'smooth',
+        block: 'center',
+      });
+    });
+    onClearInitialFeedback?.();
+  }, [initialFeedbackId, submissions, user?.uid, onClearInitialFeedback]);
 
   // Load local draft & queued offline submission
   useEffect(() => {
@@ -210,7 +232,7 @@ export function HelpImprovePage() {
       resolvedAt: null,
     });
 
-    // Notify admins without exposing complaint content
+    // Notify admins in-app with preview + trigger secure Worker push (/feedback-notify)
     try {
       const adminsSnap = await getDocs(collection(db, 'admins'));
       const adminTargets = adminsSnap.docs
@@ -220,19 +242,25 @@ export function HelpImprovePage() {
         }))
         .filter((a) => a.uid && a.uid !== user.uid);
 
+      let createdNotifId = '';
       if (adminTargets.length > 0) {
         const notifRef = doc(collection(db, 'notifications'));
+        createdNotifId = notifRef.id;
         const batch = writeBatch(db);
         const nowTs = serverTimestamp();
+        const previewDesc = draft.description.trim().slice(0, 220);
+        const msgBody = `${draft.subject.trim()}\n\n${previewDesc}${draft.description.trim().length > 220 ? '…' : ''}`;
         batch.set(notifRef, {
           title: 'New Staff Feedback',
-          message: 'A new feedback submission has been received.',
+          message: msgBody.slice(0, 2000),
           senderUid: user.uid,
           senderName: safeName,
           senderEmail: safeEmail,
           targetType: 'selected',
           recipientUids: adminTargets.map((a) => a.uid),
           recipientCount: adminTargets.length,
+          type: 'feedback',
+          feedbackId: draft.id,
           createdAt: nowTs,
         });
         for (const adm of adminTargets) {
@@ -246,6 +274,22 @@ export function HelpImprovePage() {
           });
         }
         await batch.commit();
+      }
+
+      const workerUrl = import.meta.env.VITE_FCM_WORKER_URL as string | undefined;
+      if (workerUrl) {
+        const idToken = await user.getIdToken();
+        void fetch(`${workerUrl.replace(/\/+$/, '')}/feedback-notify`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`,
+          },
+          body: JSON.stringify({
+            feedbackId: draft.id,
+            notificationId: createdNotifId || undefined,
+          }),
+        }).catch(() => {});
       }
     } catch {
       // Non-blocking: feedback itself is already saved
@@ -506,6 +550,7 @@ export function HelpImprovePage() {
               return (
                 <div
                   key={item.id}
+                  id={`staff-feedback-${item.id}`}
                   className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-xl overflow-hidden"
                 >
                   <button

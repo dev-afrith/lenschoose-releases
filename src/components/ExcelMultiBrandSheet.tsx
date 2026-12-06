@@ -1,9 +1,13 @@
 import { AlertTriangle, BarChart3, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import {
   type Brand,
   type BrandColumnState,
   computeBrandCosts,
   formatCurrency,
+  getVariationPriceForBrand,
+  isCategoryManualPricingAllowed,
+  isVariationApplicableToBrand,
   sanitizeDecimalInput,
 } from '../types/lenschoose';
 
@@ -28,6 +32,7 @@ export function ExcelMultiBrandSheet({
   onCompare,
   onRequestReset,
 }: ExcelMultiBrandSheetProps) {
+  const { activeCoatingCategories, coatingVariations, activeCoatingVariations } = useAuth();
   const selectedIdsByCol = new Map<string, string>();
   columns.forEach((col) => {
     if (col.brandId) {
@@ -57,12 +62,60 @@ export function ExcelMultiBrandSheet({
     }));
   };
 
+  const handleToggleCoatingInclude = (columnId: string, categoryId: string, included: boolean) => {
+    onUpdateColumn(columnId, (prev) => {
+      const nextSelections = { ...(prev.coatingSelections ?? {}) };
+      if (!included) {
+        delete nextSelections[categoryId];
+      } else {
+        nextSelections[categoryId] = { included: true };
+      }
+      return { ...prev, coatingSelections: nextSelections };
+    });
+  };
+
+  const handleManualCoatingAmount = (columnId: string, categoryId: string, raw: string) => {
+    const clean = sanitizeDecimalInput(raw);
+    if (clean === null) return;
+    onUpdateColumn(columnId, (prev) => {
+      const nextSelections = { ...(prev.coatingSelections ?? {}) };
+      nextSelections[categoryId] = {
+        ...(nextSelections[categoryId] ?? { included: true }),
+        included: true,
+        manualAmount: clean,
+      };
+      return { ...prev, coatingSelections: nextSelections };
+    });
+  };
+
+  const handleSelectCoatingVariation = (
+    columnId: string,
+    categoryId: string,
+    variationId: string,
+  ) => {
+    const variation = activeCoatingVariations.find((v) => v.id === variationId);
+    onUpdateColumn(columnId, (prev) => {
+      const nextSelections = { ...(prev.coatingSelections ?? {}) };
+      if (!variation) {
+        nextSelections[categoryId] = { included: true };
+      } else {
+        nextSelections[categoryId] = {
+          included: true,
+          variationId: variation.id,
+          variationTitle: variation.title,
+          appliedPrice: getVariationPriceForBrand(variation, prev.brandId),
+        };
+      }
+      return { ...prev, coatingSelections: nextSelections };
+    });
+  };
+
   const columnDiagnostics = columns.map((col) => {
     const brand = col.brandId ? brandsById.get(col.brandId) : undefined;
     const isMissingSelection = !col.brandId;
     const isDeactivatedOrDeleted = Boolean(col.brandId && (!brand || !brand.isActive));
     const baseCost = brand && brand.isActive ? brand.baseCost : 0;
-    const costs = computeBrandCosts(col, baseCost);
+    const costs = computeBrandCosts(col, baseCost, activeCoatingCategories, coatingVariations);
     return {
       columnId: col.columnId,
       brand,
@@ -75,8 +128,9 @@ export function ExcelMultiBrandSheet({
 
   const allColumnsValid = columnDiagnostics.every((d) => d.isValid);
   const anyDiscountExceeding = columnDiagnostics.some((d) => d.costs.isDiscountExceeding);
+  const anyPendingVariation = columnDiagnostics.some((d) => d.costs.hasPendingVariationSelection);
   const hasAnyWarning = columnDiagnostics.some((d) => d.isDeactivatedOrDeleted);
-  const canCompare = allColumnsValid && !anyDiscountExceeding;
+  const canCompare = allColumnsValid && !anyDiscountExceeding && !anyPendingVariation;
 
   // Groups of up to 3 brands so 1, 2, and 3 brands fit side-by-side without horizontal scrolling,
   // and 4-10 brands stack cleanly into responsive groups.
@@ -143,12 +197,36 @@ export function ExcelMultiBrandSheet({
                     <select
                       aria-label={`Select Brand ${idx + 1}`}
                       value={col.brandId}
-                      onChange={(e) =>
-                        onUpdateColumn(col.columnId, (prev) => ({
-                          ...prev,
-                          brandId: e.target.value,
-                        }))
-                      }
+                      onChange={(e) => {
+                        const nextBrandId = e.target.value;
+                        onUpdateColumn(col.columnId, (prev) => {
+                          const nextSelections: typeof prev.coatingSelections = {};
+                          if (prev.coatingSelections) {
+                            for (const [catId, sel] of Object.entries(prev.coatingSelections)) {
+                              if (!sel.included) continue;
+                              if (!sel.variationId) {
+                                nextSelections[catId] = sel;
+                                continue;
+                              }
+                              const matched = activeCoatingVariations.find((v) => v.id === sel.variationId);
+                              if (matched && isVariationApplicableToBrand(matched, nextBrandId)) {
+                                nextSelections[catId] = {
+                                  ...sel,
+                                  variationTitle: matched.title,
+                                  appliedPrice: getVariationPriceForBrand(matched, nextBrandId),
+                                };
+                              } else {
+                                nextSelections[catId] = { included: true };
+                              }
+                            }
+                          }
+                          return {
+                            ...prev,
+                            brandId: nextBrandId,
+                            coatingSelections: nextSelections,
+                          };
+                        });
+                      }}
                       className={`w-full min-w-0 rounded-md border font-medium bg-[var(--lc-input)] text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls} ${
                         diag.isDeactivatedOrDeleted
                           ? 'border-amber-500 bg-[var(--lc-warn-bg)]'
@@ -159,9 +237,9 @@ export function ExcelMultiBrandSheet({
                       {activeBrands.map((brand) => {
                         const taken = selectedElsewhere.has(brand.id);
                         return (
-                          <option key={brand.id} value={brand.id} disabled={taken}>
+                          <option key={brand.id} value={brand.id}>
                             {brand.name}
-                            {taken ? ' (Selected)' : ''}
+                            {taken ? ' (Also selected)' : ''}
                           </option>
                         );
                       })}
@@ -253,101 +331,318 @@ export function ExcelMultiBrandSheet({
               })}
             </tr>
 
-            {(
-              [
-                { key: 'arc', label: 'ARC' },
-                { key: 'blucut', label: 'BLUCUT' },
-                { key: 'blucutPremium', label: 'BLUCUT PREMIUM' },
-                { key: 'photochrom', label: 'PHOTOCHROM' },
-              ] as const
-            ).map((field) => (
-              <tr key={field.key} className="hover:bg-[var(--lc-hover)]">
-                <th
-                  scope="row"
-                  className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] break-words ${labelPad}`}
-                >
-                  {field.label}
-                </th>
-                {groupCols.map((col, localIdx) => {
-                  const idx = startIndex + localIdx;
-                  return (
-                    <td key={col.columnId} className={`border-r border-[var(--lc-border)] last:border-r-0 ${cellPad}`}>
-                      <input
-                        type="text"
-                        inputMode="decimal"
-                        aria-label={`Brand ${idx + 1} ${field.label}`}
-                        placeholder="0"
-                        value={col[field.key]}
-                        onChange={(e) => handleDecimalChange(col.columnId, field.key, e.target.value)}
-                        className={`w-full min-w-0 rounded border border-[var(--lc-border-strong)] bg-[var(--lc-input)] font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls}`}
-                      />
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
+            {activeCoatingCategories.map((cat) => {
+              const hasConfigured = coatingVariations.some((v) => v.categoryId === cat.id);
+              if (hasConfigured) {
+                return (
+                  <tr key={cat.id} className="hover:bg-[var(--lc-hover)]">
+                    <th
+                      scope="row"
+                      className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] align-top break-words ${labelPad}`}
+                    >
+                      {cat.title}
+                    </th>
+                    {groupCols.map((col, localIdx) => {
+                      const idx = startIndex + localIdx;
+                      const sel = col.coatingSelections?.[cat.id];
+                      const included = Boolean(sel?.included);
+                      const applicable = activeCoatingVariations.filter(
+                        (v) => v.categoryId === cat.id && isVariationApplicableToBrand(v, col.brandId),
+                      );
+                      const selectedVar = sel?.variationId
+                        ? applicable.find((v) => v.id === sel.variationId)
+                        : undefined;
+                      const appliedPrice = selectedVar
+                        ? getVariationPriceForBrand(selectedVar, col.brandId)
+                        : null;
 
-            {(
-              [
-                { checkKey: 'uvChecked', amountKey: 'uvAmount', label: 'UV' },
-                {
-                  checkKey: 'photochromPremiumChecked',
-                  amountKey: 'photochromPremiumAmount',
-                  label: 'PHOTOCHROM PREMIUM',
-                },
-                { checkKey: 'othersChecked', amountKey: 'othersAmount', label: 'OTHERS' },
-              ] as const
-            ).map((opt) => (
-              <tr key={opt.checkKey} className="hover:bg-[var(--lc-hover)]">
-                <th
-                  scope="row"
-                  className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] align-top break-words ${labelPad}`}
-                >
-                  {opt.label}
-                </th>
-                {groupCols.map((col, localIdx) => {
-                  const idx = startIndex + localIdx;
-                  const checked = col[opt.checkKey];
-                  return (
-                    <td key={col.columnId} className={`border-r border-[var(--lc-border)] last:border-r-0 align-top ${cellPad}`}>
-                      <div className="flex items-center min-h-[32px] gap-1 sm:gap-1.5">
-                        <label className="inline-flex items-center gap-1 cursor-pointer shrink-0 select-none">
-                          <input
-                            type="checkbox"
-                            aria-label={`Brand ${idx + 1} ${opt.label} toggle`}
-                            checked={checked}
-                            onChange={(e) =>
-                              onUpdateColumn(col.columnId, (prev) => ({
-                                ...prev,
-                                [opt.checkKey]: e.target.checked,
-                              }))
-                            }
-                            className="w-4 h-4 rounded border-[var(--lc-border-strong)] accent-[var(--lc-accent)]"
-                          />
-                          {!checked && (
-                            <span className="text-[10px] sm:text-xs font-medium text-[var(--lc-text-muted)]">
-                              Include
-                            </span>
-                          )}
-                        </label>
+                      return (
+                        <td key={col.columnId} className={`border-r border-[var(--lc-border)] last:border-r-0 align-top ${cellPad}`}>
+                          <div className="space-y-1.5">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none min-h-[28px]">
+                              <input
+                                type="checkbox"
+                                aria-label={`Brand ${idx + 1} ${cat.title} include`}
+                                checked={included}
+                                onChange={(e) =>
+                                  handleToggleCoatingInclude(col.columnId, cat.id, e.target.checked)
+                                }
+                                className="w-4 h-4 rounded border-[var(--lc-border-strong)] accent-[var(--lc-accent)]"
+                              />
+                              <span className="text-[10px] sm:text-xs font-medium text-[var(--lc-text-muted)]">
+                                Include
+                              </span>
+                            </label>
 
-                        {checked && (
+                            {included && (
+                              <div className="space-y-1">
+                                {!col.brandId ? (
+                                  <div className="text-[10px] text-[var(--lc-warn-text)]">
+                                    Select brand first
+                                  </div>
+                                ) : applicable.length === 0 ? (
+                                  <div className="text-[10px] text-[var(--lc-text-subtle)]">
+                                    No active variations
+                                  </div>
+                                ) : (
+                                  <>
+                                    <select
+                                      aria-label={`Brand ${idx + 1} ${cat.title} variation`}
+                                      value={sel?.variationId ?? ''}
+                                      onChange={(e) =>
+                                        handleSelectCoatingVariation(col.columnId, cat.id, e.target.value)
+                                      }
+                                      className={`w-full min-w-0 rounded border bg-[var(--lc-input)] text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls} ${
+                                        !selectedVar ? 'border-amber-500' : 'border-[var(--lc-border-strong)]'
+                                      }`}
+                                    >
+                                      <option value="">Select Variation</option>
+                                      {applicable.map((v) => (
+                                        <option key={v.id} value={v.id}>
+                                          {v.title} — {formatCurrency(getVariationPriceForBrand(v, col.brandId))}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    {appliedPrice !== null ? (
+                                      <div className="font-mono-tabular text-[11px] font-bold text-[var(--lc-accent-text)]">
+                                        {formatCurrency(appliedPrice)}
+                                      </div>
+                                    ) : (
+                                      <div className="text-[10px] font-medium text-amber-600 dark:text-amber-300">
+                                        Selection required
+                                      </div>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              }
+
+              if (!isCategoryManualPricingAllowed(cat)) {
+                return (
+                  <tr key={cat.id} className="hover:bg-[var(--lc-hover)]">
+                    <th
+                      scope="row"
+                      className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] break-words ${labelPad}`}
+                    >
+                      {cat.title}
+                    </th>
+                    {groupCols.map((col) => (
+                      <td
+                        key={col.columnId}
+                        className={`border-r border-[var(--lc-border)] last:border-r-0 ${cellPad}`}
+                      >
+                        <span className="text-[10px] sm:text-xs text-[var(--lc-text-subtle)] italic">
+                          Not configured
+                        </span>
+                      </td>
+                    ))}
+                  </tr>
+                );
+              }
+
+              if (
+                cat.legacyKey === 'arc' ||
+                cat.legacyKey === 'blucut' ||
+                cat.legacyKey === 'blucutPremium' ||
+                cat.legacyKey === 'photochrom'
+              ) {
+                const legacyKey = cat.legacyKey;
+                return (
+                  <tr key={cat.id} className="hover:bg-[var(--lc-hover)]">
+                    <th
+                      scope="row"
+                      className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] break-words ${labelPad}`}
+                    >
+                      {cat.title}
+                    </th>
+                    {groupCols.map((col, localIdx) => {
+                      const idx = startIndex + localIdx;
+                      return (
+                        <td key={col.columnId} className={`border-r border-[var(--lc-border)] last:border-r-0 ${cellPad}`}>
                           <input
                             type="text"
                             inputMode="decimal"
-                            aria-label={`Brand ${idx + 1} ${opt.label} amount`}
+                            aria-label={`Brand ${idx + 1} ${cat.title}`}
                             placeholder="0"
-                            value={col[opt.amountKey]}
-                            onChange={(e) => handleDecimalChange(col.columnId, opt.amountKey, e.target.value)}
+                            value={col[legacyKey]}
+                            onChange={(e) => handleDecimalChange(col.columnId, legacyKey, e.target.value)}
                             className={`w-full min-w-0 rounded border border-[var(--lc-border-strong)] bg-[var(--lc-input)] font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls}`}
                           />
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              }
+
+              if (cat.legacyKey === 'uv' || cat.legacyKey === 'photochromPremium') {
+                const checkKey = cat.legacyKey === 'uv' ? 'uvChecked' : 'photochromPremiumChecked';
+                const amountKey = cat.legacyKey === 'uv' ? 'uvAmount' : 'photochromPremiumAmount';
+                return (
+                  <tr key={cat.id} className="hover:bg-[var(--lc-hover)]">
+                    <th
+                      scope="row"
+                      className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] align-top break-words ${labelPad}`}
+                    >
+                      {cat.title}
+                    </th>
+                    {groupCols.map((col, localIdx) => {
+                      const idx = startIndex + localIdx;
+                      const checked = col[checkKey];
+                      return (
+                        <td key={col.columnId} className={`border-r border-[var(--lc-border)] last:border-r-0 align-top ${cellPad}`}>
+                          <div className="flex items-center min-h-[32px] gap-1 sm:gap-1.5">
+                            <label className="inline-flex items-center gap-1 cursor-pointer shrink-0 select-none">
+                              <input
+                                type="checkbox"
+                                aria-label={`Brand ${idx + 1} ${cat.title} toggle`}
+                                checked={checked}
+                                onChange={(e) =>
+                                  onUpdateColumn(col.columnId, (prev) => ({
+                                    ...prev,
+                                    [checkKey]: e.target.checked,
+                                  }))
+                                }
+                                className="w-4 h-4 rounded border-[var(--lc-border-strong)] accent-[var(--lc-accent)]"
+                              />
+                              {!checked && (
+                                <span className="text-[10px] sm:text-xs font-medium text-[var(--lc-text-muted)]">
+                                  Include
+                                </span>
+                              )}
+                            </label>
+
+                            {checked && (
+                              <input
+                                type="text"
+                                inputMode="decimal"
+                                aria-label={`Brand ${idx + 1} ${cat.title} amount`}
+                                placeholder="0"
+                                value={col[amountKey]}
+                                onChange={(e) => handleDecimalChange(col.columnId, amountKey, e.target.value)}
+                                className={`w-full min-w-0 rounded border border-[var(--lc-border-strong)] bg-[var(--lc-input)] font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls}`}
+                              />
+                            )}
+                          </div>
+                        </td>
+                      );
+                    })}
+                  </tr>
+                );
+              }
+
+              // Custom category with manual pricing enabled & no configured variations
+              return (
+                <tr key={cat.id} className="hover:bg-[var(--lc-hover)]">
+                  <th
+                    scope="row"
+                    className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] align-top break-words ${labelPad}`}
+                  >
+                    {cat.title}
+                  </th>
+                  {groupCols.map((col, localIdx) => {
+                    const idx = startIndex + localIdx;
+                    const sel = col.coatingSelections?.[cat.id];
+                    const checked = Boolean(sel?.included);
+                    return (
+                      <td
+                        key={col.columnId}
+                        className={`border-r border-[var(--lc-border)] last:border-r-0 align-top ${cellPad}`}
+                      >
+                        <div className="space-y-1.5">
+                          <label className="inline-flex items-center gap-1.5 cursor-pointer select-none min-h-[28px]">
+                            <input
+                              type="checkbox"
+                              aria-label={`Brand ${idx + 1} ${cat.title} include`}
+                              checked={checked}
+                              onChange={(e) =>
+                                handleToggleCoatingInclude(col.columnId, cat.id, e.target.checked)
+                              }
+                              className="w-4 h-4 rounded border-[var(--lc-border-strong)] accent-[var(--lc-accent)]"
+                            />
+                            {!checked && (
+                              <span className="text-[10px] sm:text-xs font-medium text-[var(--lc-text-muted)]">
+                                Include
+                              </span>
+                            )}
+                          </label>
+                          {checked && (
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              aria-label={`Brand ${idx + 1} ${cat.title} amount`}
+                              placeholder="0"
+                              value={sel?.manualAmount ?? ''}
+                              onChange={(e) =>
+                                handleManualCoatingAmount(col.columnId, cat.id, e.target.value)
+                              }
+                              className={`w-full min-w-0 rounded border border-[var(--lc-border-strong)] bg-[var(--lc-input)] font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls}`}
+                            />
+                          )}
+                        </div>
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+
+            <tr className="hover:bg-[var(--lc-hover)]">
+              <th
+                scope="row"
+                className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] align-top break-words ${labelPad}`}
+              >
+                OTHERS
+              </th>
+              {groupCols.map((col, localIdx) => {
+                const idx = startIndex + localIdx;
+                const checked = col.othersChecked;
+                return (
+                  <td key={col.columnId} className={`border-r border-[var(--lc-border)] last:border-r-0 align-top ${cellPad}`}>
+                    <div className="flex items-center min-h-[32px] gap-1 sm:gap-1.5">
+                      <label className="inline-flex items-center gap-1 cursor-pointer shrink-0 select-none">
+                        <input
+                          type="checkbox"
+                          aria-label={`Brand ${idx + 1} OTHERS toggle`}
+                          checked={checked}
+                          onChange={(e) =>
+                            onUpdateColumn(col.columnId, (prev) => ({
+                              ...prev,
+                              othersChecked: e.target.checked,
+                            }))
+                          }
+                          className="w-4 h-4 rounded border-[var(--lc-border-strong)] accent-[var(--lc-accent)]"
+                        />
+                        {!checked && (
+                          <span className="text-[10px] sm:text-xs font-medium text-[var(--lc-text-muted)]">
+                            Include
+                          </span>
                         )}
-                      </div>
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
+                      </label>
+
+                      {checked && (
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          aria-label={`Brand ${idx + 1} OTHERS amount`}
+                          placeholder="0"
+                          value={col.othersAmount}
+                          onChange={(e) => handleDecimalChange(col.columnId, 'othersAmount', e.target.value)}
+                          className={`w-full min-w-0 rounded border border-[var(--lc-border-strong)] bg-[var(--lc-input)] font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls}`}
+                        />
+                      )}
+                    </div>
+                  </td>
+                );
+              })}
+            </tr>
 
             <tr className="bg-[var(--lc-surface-alt)] border-t-2 border-[var(--lc-border-strong)]">
               <th
@@ -506,9 +801,11 @@ export function ExcelMultiBrandSheet({
         <p className="text-xs text-[var(--lc-text-subtle)]">
           {!allColumnsValid
             ? 'Select a valid active brand for every column to enable comparison.'
-            : anyDiscountExceeding
-              ? 'Adjust Discount Amount(s) exceeding Gross Specs Cost before comparing.'
-              : ''}
+            : anyPendingVariation
+              ? 'Select a variation for every included coating category before comparing.'
+              : anyDiscountExceeding
+                ? 'Adjust Discount Amount(s) exceeding Gross Specs Cost before comparing.'
+                : ''}
         </p>
 
         <button

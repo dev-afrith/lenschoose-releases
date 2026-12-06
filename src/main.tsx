@@ -27,4 +27,5 @@ if (Capacitor.isNativePlatform() && 'serviceWorker' in navigator) {
   })();
 }
 
+(window as unknown as { __LC_APP_MOUNTED__?: boolean }).__LC_APP_MOUNTED__ = true;
 createRoot(document.getElementById('root')!).render(<App />);

@@ -6,8 +6,10 @@ import {
   ChevronRight,
   Eye,
   KeyRound,
+  Layers,
   ListOrdered,
   LogOut,
+  Megaphone,
   MessageSquarePlus,
   MessageSquareWarning,
   Minus,
@@ -17,11 +19,12 @@ import {
   Shield,
   ShieldCheck,
   Smartphone,
+  Tag,
   Trash2,
   Users,
   ZoomIn,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
 import { useNotifications } from '../context/NotificationContext';
@@ -30,10 +33,12 @@ import { DEFAULT_ZOOM, MAX_ZOOM, MIN_ZOOM, useZoom, ZOOM_STEP } from '../context
 import { getAutoDownloadPref, setAutoDownloadPref, type UpdateStage } from '../hooks/useAppUpdate';
 import type { AppVersionInfo } from '../lib/appUpdater';
 import { db } from '../lib/firebase';
+import { formatSyncTimestamp } from '../lib/offlineCache';
 import type { AppSection } from '../types/lenschoose';
 import { CheckUpdatesButton } from './CheckUpdatesButton';
 import { LensPriorityManager } from './LensPriorityManager';
 import { ThemeSelector } from './ThemeSelector';
+import type { TutorialMode } from './TutorialOverlay';
 import { UserAvatar } from './UserAvatar';
 
 export type SettingsSubpage =
@@ -42,6 +47,7 @@ export type SettingsSubpage =
   | 'theme'
   | 'zoom'
   | 'notifications'
+  | 'tutorial'
   | 'staff'
   | 'passcode'
   | 'authorize-admin'
@@ -56,8 +62,9 @@ interface SettingsPageProps {
   updateError?: string | null;
   onCheckUpdates?: () => void;
   onNavigate?: (section: AppSection) => void;
-  onReplayTutorial?: () => void;
+  onReplayTutorial?: (mode?: TutorialMode) => void;
   onRequestSignOut?: () => void;
+  registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
   staffCount?: number;
   renderAdminSubpage?: (subpage: 'staff' | 'passcode' | 'authorize-admin') => React.ReactNode;
 }
@@ -122,10 +129,20 @@ export function SettingsPage({
   onNavigate,
   onReplayTutorial,
   onRequestSignOut,
+  registerBackHandler,
   staffCount,
   renderAdminSubpage,
 }: SettingsPageProps) {
-  const { user, isActualAdmin, effectiveRole, approvalStatus, setPreviewAsUser, isOnline } = useAuth();
+  const {
+    user,
+    isActualAdmin,
+    effectiveRole,
+    approvalStatus,
+    setPreviewAsUser,
+    isOnline,
+    syncStatus,
+    lastSyncedAt,
+  } = useAuth();
   const { confirm, confirmAsync } = useConfirm();
   const { theme } = useTheme();
   const { zoom, setZoom } = useZoom();
@@ -246,6 +263,18 @@ export function SettingsPage({
     }
   };
 
+  useEffect(() => {
+    if (!registerBackHandler) return;
+    registerBackHandler(async () => {
+      if (subpage !== 'menu') {
+        await handleBackToMenu();
+        return true;
+      }
+      return false;
+    });
+    return () => registerBackHandler(null);
+  });
+
   // Guard admin-only subpages by actual admin authorization
   if (
     (subpage === 'staff' || subpage === 'passcode' || subpage === 'authorize-admin' || subpage === 'priority') &&
@@ -260,6 +289,7 @@ export function SettingsPage({
       theme: 'Appearance & Theme',
       zoom: 'Application Zoom',
       notifications: 'Notification Preferences',
+      tutorial: 'App Tutorial',
       staff: 'Staff Management',
       passcode: 'Admin Passcode',
       'authorize-admin': 'Authorize Admin',
@@ -403,6 +433,29 @@ export function SettingsPage({
           </div>
         )}
 
+        {subpage === 'tutorial' && (
+          <div className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-2xl divide-y divide-[var(--lc-border)] overflow-hidden shadow-xs">
+            <SettingsRow
+              icon={BookOpen}
+              title="Getting Started"
+              subtitle="Core LensChoose workflow & features"
+              onClick={() => onReplayTutorial?.('getting-started')}
+            />
+            <SettingsRow
+              icon={BookOpen}
+              title="What's New — v1.1.10"
+              subtitle="Coating Management 2.0, brand pricing, swipe & drag-to-reorder"
+              onClick={() => onReplayTutorial?.('whats-new')}
+            />
+            <SettingsRow
+              icon={BookOpen}
+              title="View All Tutorials"
+              subtitle="Complete walkthrough"
+              onClick={() => onReplayTutorial?.('all')}
+            />
+          </div>
+        )}
+
         {(subpage === 'staff' || subpage === 'passcode' || subpage === 'authorize-admin') &&
           isAdminMode &&
           renderAdminSubpage?.(subpage)}
@@ -452,6 +505,11 @@ export function SettingsPage({
                 <span>Auto-download verified updates</span>
               </label>
             )}
+
+            <div className="pt-3 border-t border-[var(--lc-border)] text-xs text-[var(--lc-text-subtle)] flex items-center justify-between gap-2">
+              <span>Offline Cache Status ({syncStatus})</span>
+              <span>Last synced: {formatSyncTimestamp(lastSyncedAt)}</span>
+            </div>
           </div>
         )}
 
@@ -564,6 +622,32 @@ export function SettingsPage({
         </div>
       </div>
 
+      {/* BRAND & COATING MANAGEMENT (Admin Only) */}
+      {isAdminMode && (
+        <div className="space-y-1.5">
+          <div className="px-1 text-[11px] font-bold uppercase tracking-wider text-[var(--lc-text-subtle)]">
+            Brand &amp; Coating Management
+          </div>
+          <div className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-2xl divide-y divide-[var(--lc-border)] overflow-hidden shadow-xs">
+            <SettingsRow
+              icon={Tag}
+              title="Brand Management"
+              onClick={() => onNavigate?.('brands')}
+            />
+            <SettingsRow
+              icon={ListOrdered}
+              title="Manage Lens Priority"
+              onClick={() => setSubpage('priority')}
+            />
+            <SettingsRow
+              icon={Layers}
+              title="Manage Coating Variations"
+              onClick={() => onNavigate?.('manage-coating-variations')}
+            />
+          </div>
+        </div>
+      )}
+
       {/* ADMINISTRATION (Admin Only) */}
       {isAdminMode && (
         <div className="space-y-1.5">
@@ -580,20 +664,17 @@ export function SettingsPage({
             <SettingsRow
               icon={KeyRound}
               title="Admin Passcode"
-              subtitle="Manage security passcode"
               onClick={() => setSubpage('passcode')}
             />
             <SettingsRow
               icon={ShieldCheck}
               title="Authorize Admin"
-              subtitle="Manage administrator access"
               onClick={() => setSubpage('authorize-admin')}
             />
             <SettingsRow
-              icon={ListOrdered}
-              title="Manage Lens Priority"
-              subtitle="Reorder active lens brands"
-              onClick={() => setSubpage('priority')}
+              icon={Megaphone}
+              title="Send Notifications"
+              onClick={() => onNavigate?.('manage-notifications')}
             />
             <SettingsRow
               icon={Eye}
@@ -613,7 +694,8 @@ export function SettingsPage({
           <SettingsRow
             icon={BookOpen}
             title="App Tutorial"
-            onClick={() => onReplayTutorial?.()}
+            subtitle="Getting Started & What's New (v1.1.10)"
+            onClick={() => setSubpage('tutorial')}
           />
           <SettingsRow
             icon={MessageSquarePlus}
@@ -645,23 +727,18 @@ export function SettingsPage({
           <SettingsRow
             icon={Shield}
             title="Privacy & Account Data"
-            subtitle="Privacy policy and account deletion"
             onClick={() => setSubpage('privacy')}
           />
+          {onRequestSignOut && (
+            <SettingsRow
+              icon={LogOut}
+              title="Sign Out"
+              danger
+              onClick={onRequestSignOut}
+            />
+          )}
         </div>
       </div>
-
-      {/* SIGN OUT */}
-      {onRequestSignOut && (
-        <div className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-2xl overflow-hidden shadow-xs">
-          <SettingsRow
-            icon={LogOut}
-            title="Sign Out"
-            danger
-            onClick={onRequestSignOut}
-          />
-        </div>
-      )}
 
       {/* Footer */}
       <div className="pt-2 pb-4 text-center space-y-0.5">

@@ -13,6 +13,7 @@ import {
 import { classifyStaffAndAdmins } from '../lib/staffClassification';
 import type { AdminRecord, ApprovalStatus, AppSection, UserProfile, UserRole } from '../types/lenschoose';
 import { SettingsPage } from './SettingsPage';
+import type { TutorialMode } from './TutorialOverlay';
 import { UserAvatar } from './UserAvatar';
 import { hashAdminPasscode } from '../lib/passcodeCrypto';
 
@@ -51,8 +52,9 @@ interface AdminSettingsProps {
   updateError?: string | null;
   onCheckUpdates?: () => void;
   onNavigate?: (section: AppSection) => void;
-  onReplayTutorial?: () => void;
+  onReplayTutorial?: (mode?: TutorialMode) => void;
   onRequestSignOut?: () => void;
+  registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
 }
 
 type StaffFilter = 'all' | ApprovalStatus;
@@ -186,8 +188,8 @@ export function AdminSettings(props: AdminSettingsProps) {
     if (!user) return;
     setPasscodeStatus(null);
 
-    if (newPasscode.length < 6) {
-      setPasscodeStatus('Passcode must be at least 6 characters.');
+    if (newPasscode.length < 8 || !/[a-zA-Z]/.test(newPasscode) || !/[0-9]/.test(newPasscode)) {
+      setPasscodeStatus('Passcode must be at least 8 characters and include both letters and numbers.');
       return;
     }
     if (newPasscode !== confirmPasscode) {
@@ -823,14 +825,14 @@ export function AdminSettings(props: AdminSettingsProps) {
                   {formatDate(selectedStaffDetails.updatedAt)}
                 </span>
               </div>
-              {selectedStaffDetails.theme && (
-                <div className="p-3 flex items-center justify-between gap-3">
-                  <span className="text-[var(--lc-text-subtle)]">Theme Preference</span>
-                  <span className="text-[var(--lc-text)] capitalize">
-                    {selectedStaffDetails.theme.replace('-', ' ')}
-                  </span>
-                </div>
-              )}
+              <div className="p-3 flex items-center justify-between gap-3">
+                <span className="text-[var(--lc-text-subtle)]">Theme Preference</span>
+                <span className="text-[var(--lc-text)] capitalize">
+                  {selectedStaffDetails.theme
+                    ? selectedStaffDetails.theme.replace('-', ' ')
+                    : 'Default'}
+                </span>
+              </div>
             </div>
 
             <div className="flex justify-end">

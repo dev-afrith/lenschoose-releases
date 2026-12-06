@@ -1,7 +1,8 @@
 import { ArrowRight, Calculator, Layers } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
+import { clearCalculationDraft, saveCalculationDraft } from '../lib/offlineCache';
 import {
   type Brand,
   type BrandColumnState,
@@ -17,6 +18,7 @@ export interface CalculatorSessionState {
   requestedCount: string;
   columns: BrandColumnState[];
   nextColSeq: number;
+  priceSnapshotByBrandId?: Record<string, number>;
 }
 
 interface CalculatorWorkspaceProps {
@@ -30,12 +32,42 @@ export function CalculatorWorkspace({
   setSession,
   onOpenBenefits,
 }: CalculatorWorkspaceProps) {
-  const { activeBrands, brands, dataLoading } = useAuth();
+  const { user, activeBrands, brands, dataLoading } = useAuth();
   const { confirm } = useConfirm();
   const [countError, setCountError] = useState<string | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+
+  // Save unfinished calculation draft automatically per authenticated user
+  useEffect(() => {
+    if (!user) return;
+    if (session.stage === 'count' && session.columns.length === 0) return;
+    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    saveTimerRef.current = window.setTimeout(() => {
+      saveCalculationDraft(user.uid, session);
+    }, 250);
+    return () => {
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+    };
+  }, [user, session]);
 
   const brandsById = new Map<string, Brand>();
-  brands.forEach((b) => brandsById.set(b.id, b));
+  brands.forEach((b) => {
+    const snapPrice = session.priceSnapshotByBrandId?.[b.id];
+    brandsById.set(
+      b.id,
+      typeof snapPrice === 'number' && Number.isFinite(snapPrice)
+        ? { ...b, baseCost: snapPrice }
+        : b,
+    );
+  });
+
+  const buildPriceSnapshot = (): Record<string, number> => {
+    const snap: Record<string, number> = {};
+    brands.forEach((b) => {
+      snap[b.id] = b.baseCost;
+    });
+    return snap;
+  };
 
   const startWithCount = (countVal?: number) => {
     const parsed = countVal ?? Number(session.requestedCount);
@@ -57,6 +89,7 @@ export function CalculatorWorkspace({
       requestedCount: String(parsed),
       columns: cols,
       nextColSeq: seq,
+      priceSnapshotByBrandId: buildPriceSnapshot(),
     });
   };
 
@@ -114,11 +147,15 @@ export function CalculatorWorkspace({
     });
     if (!ok) return;
     setCountError(null);
+    if (user) {
+      clearCalculationDraft(user.uid);
+    }
     setSession((prev) => ({
       stage: 'count',
       requestedCount: '2',
       columns: [],
       nextColSeq: prev.nextColSeq + 1,
+      priceSnapshotByBrandId: undefined,
     }));
   };
 

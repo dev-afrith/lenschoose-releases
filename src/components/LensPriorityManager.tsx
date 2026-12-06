@@ -1,8 +1,9 @@
 import { doc, serverTimestamp, writeBatch } from 'firebase/firestore';
-import { ArrowDown, ArrowUp, GripVertical, ListOrdered, Loader2 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { GripVertical, ListOrdered, Loader2 } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
+import { useVerticalDragReorder } from '../hooks/useVerticalDragReorder';
 import { db } from '../lib/firebase';
 import type { Brand } from '../types/lenschoose';
 
@@ -15,7 +16,6 @@ export function LensPriorityManager({ onClose }: { onClose?: () => void } = {}) 
   const [statusMsg, setStatusMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(
     null,
   );
-  const [dragIndex, setDragIndex] = useState<number | null>(null);
 
   useEffect(() => {
     if (!dirty) {
@@ -23,17 +23,23 @@ export function LensPriorityManager({ onClose }: { onClose?: () => void } = {}) 
     }
   }, [activeBrands, dirty]);
 
-  const moveItem = (fromIndex: number, toIndex: number) => {
-    if (toIndex < 0 || toIndex >= orderedBrands.length || fromIndex === toIndex) return;
-    setOrderedBrands((prev) => {
-      const next = [...prev];
-      const [moved] = next.splice(fromIndex, 1);
-      next.splice(toIndex, 0, moved);
-      return next;
-    });
-    setDirty(true);
-    setStatusMsg(null);
-  };
+  const moveItem = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (toIndex < 0 || toIndex >= orderedBrands.length || fromIndex === toIndex) return;
+      setOrderedBrands((prev) => {
+        const next = [...prev];
+        const [moved] = next.splice(fromIndex, 1);
+        next.splice(toIndex, 0, moved);
+        return next;
+      });
+      setDirty(true);
+      setStatusMsg(null);
+    },
+    [orderedBrands.length],
+  );
+
+  const { isDragging, dragActiveIndex, dragOverIndex, getHandleProps, getItemProps } =
+    useVerticalDragReorder(orderedBrands.length, moveItem, saving);
 
   const handleCancel = async () => {
     if (dirty) {
@@ -95,7 +101,7 @@ export function LensPriorityManager({ onClose }: { onClose?: () => void } = {}) 
             </h2>
           </div>
           <p className="text-xs text-[var(--lc-text-muted)] mt-1">
-            Reorder active lens brands using drag-and-drop or Move Up/Down buttons. Changes sync in real time across all clinic devices without affecting prices or saved selections.
+            Drag the grip handle to reorder active lens brands (or use Up/Down arrow keys when focused on a handle). Changes sync in real time across all clinic devices without affecting prices or saved selections.
           </p>
         </div>
 
@@ -138,65 +144,47 @@ export function LensPriorityManager({ onClose }: { onClose?: () => void } = {}) 
           No active lens brands available to order.
         </div>
       ) : (
-        <div className="space-y-2">
-          {orderedBrands.map((brand, idx) => (
-            <div
-              key={brand.id}
-              draggable
-              onDragStart={() => setDragIndex(idx)}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={() => {
-                if (dragIndex !== null) {
-                  moveItem(dragIndex, idx);
-                  setDragIndex(null);
-                }
-              }}
-              onDragEnd={() => setDragIndex(null)}
-              className={`flex items-center justify-between gap-3 p-3 rounded-xl border transition-colors ${
-                dragIndex === idx
-                  ? 'bg-[var(--lc-soft-bg)] border-[var(--lc-accent)]'
-                  : 'bg-[var(--lc-surface-alt)] border-[var(--lc-border)] hover:border-[var(--lc-border-strong)]'
-              }`}
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <GripVertical className="w-4 h-4 text-[var(--lc-text-subtle)] shrink-0 cursor-grab" />
-                <span className="w-7 h-7 rounded-lg bg-[var(--lc-soft-bg)] text-[var(--lc-soft-text)] font-mono-tabular text-xs font-bold flex items-center justify-center border border-[var(--lc-border)] shrink-0">
-                  #{idx + 1}
-                </span>
-                <div className="min-w-0">
-                  <div className="text-sm font-semibold text-[var(--lc-text)] truncate">
-                    {brand.name}
-                  </div>
-                  <div className="text-[11px] text-[var(--lc-text-subtle)] font-mono-tabular">
-                    Base ₹{brand.baseCost.toLocaleString('en-IN')}
+        <div className="space-y-2" data-drag-reordering={isDragging ? 'true' : undefined}>
+          {orderedBrands.map((brand, idx) => {
+            const itemProps = getItemProps(idx);
+            const isActive = dragActiveIndex === idx;
+            const isOver = dragOverIndex === idx && dragActiveIndex !== idx;
+            return (
+              <div
+                key={brand.id}
+                {...itemProps}
+                className={`flex items-center justify-between gap-3 p-3 rounded-xl border transition-colors ${
+                  isActive
+                    ? 'bg-[var(--lc-soft-bg)] border-[var(--lc-accent)] shadow-md'
+                    : isOver
+                      ? 'bg-[var(--lc-hover)] border-[var(--lc-accent)] border-dashed'
+                      : 'bg-[var(--lc-surface-alt)] border-[var(--lc-border)] hover:border-[var(--lc-border-strong)]'
+                }`}
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  <button
+                    type="button"
+                    {...getHandleProps(idx, brand.name)}
+                    disabled={saving}
+                    className="touch-none p-2 -ml-1 rounded-lg text-[var(--lc-text-subtle)] hover:text-[var(--lc-text)] hover:bg-[var(--lc-hover)] cursor-grab active:cursor-grabbing shrink-0 focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+                  >
+                    <GripVertical className="w-4 h-4" />
+                  </button>
+                  <span className="w-7 h-7 rounded-lg bg-[var(--lc-soft-bg)] text-[var(--lc-soft-text)] font-mono-tabular text-xs font-bold flex items-center justify-center border border-[var(--lc-border)] shrink-0">
+                    #{idx + 1}
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-[var(--lc-text)] break-words">
+                      {brand.name}
+                    </div>
+                    <div className="text-[11px] text-[var(--lc-text-subtle)] font-mono-tabular">
+                      Base ₹{brand.baseCost.toLocaleString('en-IN')}
+                    </div>
                   </div>
                 </div>
               </div>
-
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  disabled={idx === 0 || saving}
-                  onClick={() => moveItem(idx, idx - 1)}
-                  aria-label={`Move ${brand.name} up`}
-                  title="Move Up"
-                  className="p-2 rounded-lg bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] text-[var(--lc-text)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
-                >
-                  <ArrowUp className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  disabled={idx === orderedBrands.length - 1 || saving}
-                  onClick={() => moveItem(idx, idx + 1)}
-                  aria-label={`Move ${brand.name} down`}
-                  title="Move Down"
-                  className="p-2 rounded-lg bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] text-[var(--lc-text)] disabled:opacity-35 disabled:cursor-not-allowed transition-colors"
-                >
-                  <ArrowDown className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </section>

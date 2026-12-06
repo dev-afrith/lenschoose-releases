@@ -25,6 +25,7 @@ import { FullscreenImageViewer } from './FullscreenImageViewer';
 
 interface BenefitsGalleryProps {
   category: 'coating' | 'design';
+  registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
 }
 
 async function compressImageFile(file: File): Promise<string> {
@@ -89,7 +90,7 @@ function BenefitCardImage({ src, alt }: { src: string; alt: string }) {
   );
 }
 
-export function BenefitsGallery({ category }: BenefitsGalleryProps) {
+export function BenefitsGallery({ category, registerBackHandler }: BenefitsGalleryProps) {
   const { user, benefits, effectiveRole, dataLoading } = useAuth();
   const { confirm, confirmAsync } = useConfirm();
   const [showForm, setShowForm] = useState(false);
@@ -105,6 +106,22 @@ export function BenefitsGallery({ category }: BenefitsGalleryProps) {
     subtitle: string;
     imageUrl: string;
   } | null>(null);
+
+  useEffect(() => {
+    if (!registerBackHandler) return;
+    registerBackHandler(async () => {
+      if (fullscreenImage) {
+        setFullscreenImage(null);
+        return true;
+      }
+      if (showForm) {
+        setShowForm(false);
+        return true;
+      }
+      return false;
+    });
+    return () => registerBackHandler(null);
+  });
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {

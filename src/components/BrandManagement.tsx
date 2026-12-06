@@ -7,7 +7,9 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  ArrowLeft,
   ChevronDown,
+  Layers,
   ListOrdered,
   Pencil,
   Plus,
@@ -15,14 +17,24 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
 import { db } from '../lib/firebase';
 import { type Brand, formatCurrency, sanitizeDecimalInput } from '../types/lenschoose';
 import { LensPriorityManager } from './LensPriorityManager';
 
-export function BrandManagement() {
+interface BrandManagementProps {
+  onBack?: () => void;
+  onOpenCoatingVariations?: () => void;
+  registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
+}
+
+export function BrandManagement({
+  onBack,
+  onOpenCoatingVariations,
+  registerBackHandler,
+}: BrandManagementProps = {}) {
   const { user, brands, effectiveRole } = useAuth();
   const { confirm, confirmAsync } = useConfirm();
   const [search, setSearch] = useState('');
@@ -59,6 +71,24 @@ export function BrandManagement() {
       );
     });
   }, [brands, search, filterStatus]);
+
+  useEffect(() => {
+    if (!registerBackHandler) return;
+    registerBackHandler(async () => {
+      if (showPriorityView) {
+        setShowPriorityView(false);
+        return true;
+      }
+      if (showAddForm || editingId) {
+        setShowAddForm(false);
+        setEditingId(null);
+        setFormError(null);
+        return true;
+      }
+      return false;
+    });
+    return () => registerBackHandler(null);
+  }, [registerBackHandler, showPriorityView, showAddForm, editingId]);
 
   if (effectiveRole !== 'admin') {
     return (
@@ -248,11 +278,23 @@ export function BrandManagement() {
   return (
     <div className="max-w-4xl mx-auto space-y-4">
       <div className="space-y-3">
-        <h1 className="font-display text-2xl font-bold text-[var(--lc-text)]">
-          Brand Management
-        </h1>
+        <div className="flex items-center gap-3">
+          {onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[var(--lc-border-strong)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] text-xs font-semibold text-[var(--lc-text)] shrink-0"
+            >
+              <ArrowLeft className="w-4 h-4" />
+              <span>Back</span>
+            </button>
+          )}
+          <h1 className="font-display text-2xl font-bold text-[var(--lc-text)]">
+            Brand Management
+          </h1>
+        </div>
 
-        <div className="grid grid-cols-2 sm:flex sm:items-center gap-2.5">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2.5">
           <button
             type="button"
             onClick={openAdd}
@@ -270,6 +312,17 @@ export function BrandManagement() {
             <ListOrdered className="w-4 h-4" />
             Manage Priority
           </button>
+
+          {onOpenCoatingVariations && (
+            <button
+              type="button"
+              onClick={onOpenCoatingVariations}
+              className="col-span-2 sm:col-span-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded-xl transition-colors whitespace-nowrap"
+            >
+              <Layers className="w-4 h-4" />
+              Manage Coating Variations
+            </button>
+          )}
         </div>
       </div>
 

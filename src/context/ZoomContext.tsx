@@ -40,7 +40,8 @@ export function ZoomProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const scale = zoom / 100;
     document.documentElement.style.setProperty('--lc-zoom', String(scale));
-    document.documentElement.style.fontSize = `${16 * scale}px`;
+    // Keep root html font-size at 16px so fixed top header and bottom navigation never scale out of bounds.
+    document.documentElement.style.fontSize = '16px';
     try {
       window.localStorage.setItem(STORAGE_KEY, String(zoom));
     } catch {

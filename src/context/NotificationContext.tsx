@@ -121,12 +121,18 @@ async function hashTokenId(token: string): Promise<string> {
     .join('');
 }
 
+export interface NotificationTapTarget {
+  type: 'notification' | 'feedback' | 'feedback_update' | 'app_update';
+  notificationId?: string;
+  feedbackId?: string;
+}
+
 export function NotificationProvider({
   children,
   onNavigateToNotifications,
 }: {
   children: React.ReactNode;
-  onNavigateToNotifications?: (notificationId: string) => void;
+  onNavigateToNotifications?: (target: NotificationTapTarget) => void;
 }) {
   const { user, authReady, isActualAdmin, approvalStatus } = useAuth();
   const [rawNotifications, setRawNotifications] = useState<NotificationRecord[]>([]);
@@ -203,6 +209,8 @@ export function NotificationProvider({
             targetType: data.targetType === 'selected' ? 'selected' : 'all',
             recipientUids: Array.isArray(data.recipientUids) ? data.recipientUids.map(String) : [],
             recipientCount: Number(data.recipientCount ?? 0),
+            type: typeof data.type === 'string' ? data.type : undefined,
+            feedbackId: typeof data.feedbackId === 'string' ? data.feedbackId : undefined,
             createdAt: data.createdAt,
           };
         });
@@ -287,6 +295,8 @@ export function NotificationProvider({
           {
             token: tokenValue,
             platform: Capacitor.getPlatform(),
+            appVersionCode: __APP_BUILD__,
+            appVersionName: __APP_VERSION__,
             updatedAt: serverTimestamp(),
           },
           { merge: true },
@@ -324,12 +334,22 @@ export function NotificationProvider({
         const tapListener = await PushNotifications.addListener(
           'pushNotificationActionPerformed',
           (action) => {
-            const notifId = action.notification?.data?.notificationId as string | undefined;
+            const data = (action.notification?.data ?? {}) as Record<string, string | undefined>;
+            const notifId = data.notificationId;
+            const feedbackId = data.feedbackId;
+            const tapType = data.type;
+
             if (notifId) {
               setSelectedNotificationId(notifId);
-              onNavRef.current?.(notifId);
+            }
+            if (tapType === 'feedback' && feedbackId) {
+              onNavRef.current?.({ type: 'feedback', feedbackId, notificationId: notifId });
+            } else if (tapType === 'feedback_update' && feedbackId) {
+              onNavRef.current?.({ type: 'feedback_update', feedbackId, notificationId: notifId });
+            } else if (tapType === 'app_update') {
+              onNavRef.current?.({ type: 'app_update', notificationId: notifId });
             } else {
-              onNavRef.current?.('');
+              onNavRef.current?.({ type: 'notification', notificationId: notifId });
             }
           },
         );

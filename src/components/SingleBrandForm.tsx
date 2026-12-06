@@ -1,9 +1,13 @@
 import { AlertTriangle, Calculator, Plus, RotateCcw } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import {
   type Brand,
   type BrandColumnState,
   computeBrandCosts,
   formatCurrency,
+  getVariationPriceForBrand,
+  isCategoryManualPricingAllowed,
+  isVariationApplicableToBrand,
   sanitizeDecimalInput,
 } from '../types/lenschoose';
 
@@ -26,12 +30,13 @@ export function SingleBrandForm({
   onCalculate,
   onRequestReset,
 }: SingleBrandFormProps) {
+  const { activeCoatingCategories, coatingVariations, activeCoatingVariations } = useAuth();
   const selectedBrand = column.brandId ? brandsById.get(column.brandId) : undefined;
   const isInvalidOrInactive = Boolean(
     column.brandId && (!selectedBrand || !selectedBrand.isActive),
   );
   const baseCost = selectedBrand && selectedBrand.isActive ? selectedBrand.baseCost : 0;
-  const costs = computeBrandCosts(column, baseCost);
+  const costs = computeBrandCosts(column, baseCost, activeCoatingCategories, coatingVariations);
 
   const handleDecimalChange = (
     field:
@@ -55,8 +60,55 @@ export function SingleBrandForm({
   };
 
   const canCalculate = Boolean(
-    selectedBrand && selectedBrand.isActive && !costs.isDiscountExceeding,
+    selectedBrand &&
+      selectedBrand.isActive &&
+      !costs.isDiscountExceeding &&
+      !costs.hasPendingVariationSelection,
   );
+
+  const handleToggleCoatingInclude = (categoryId: string, included: boolean) => {
+    onUpdateColumn(column.columnId, (prev) => {
+      const nextSelections = { ...(prev.coatingSelections ?? {}) };
+      if (!included) {
+        delete nextSelections[categoryId];
+      } else {
+        nextSelections[categoryId] = { included: true };
+      }
+      return { ...prev, coatingSelections: nextSelections };
+    });
+  };
+
+  const handleManualCoatingAmount = (categoryId: string, raw: string) => {
+    const clean = sanitizeDecimalInput(raw);
+    if (clean === null) return;
+    onUpdateColumn(column.columnId, (prev) => {
+      const nextSelections = { ...(prev.coatingSelections ?? {}) };
+      nextSelections[categoryId] = {
+        ...(nextSelections[categoryId] ?? { included: true }),
+        included: true,
+        manualAmount: clean,
+      };
+      return { ...prev, coatingSelections: nextSelections };
+    });
+  };
+
+  const handleSelectCoatingVariation = (categoryId: string, variationId: string) => {
+    const variation = activeCoatingVariations.find((v) => v.id === variationId);
+    onUpdateColumn(column.columnId, (prev) => {
+      const nextSelections = { ...(prev.coatingSelections ?? {}) };
+      if (!variation) {
+        nextSelections[categoryId] = { included: true };
+      } else {
+        nextSelections[categoryId] = {
+          included: true,
+          variationId: variation.id,
+          variationTitle: variation.title,
+          appliedPrice: getVariationPriceForBrand(variation, prev.brandId),
+        };
+      }
+      return { ...prev, coatingSelections: nextSelections };
+    });
+  };
 
   return (
     <div className="space-y-6">
@@ -144,12 +196,36 @@ export function SingleBrandForm({
               <select
                 id="single-brand-select"
                 value={column.brandId}
-                onChange={(e) =>
-                  onUpdateColumn(column.columnId, (prev) => ({
-                    ...prev,
-                    brandId: e.target.value,
-                  }))
-                }
+                onChange={(e) => {
+                  const nextBrandId = e.target.value;
+                  onUpdateColumn(column.columnId, (prev) => {
+                    const nextSelections: typeof prev.coatingSelections = {};
+                    if (prev.coatingSelections) {
+                      for (const [catId, sel] of Object.entries(prev.coatingSelections)) {
+                        if (!sel.included) continue;
+                        if (!sel.variationId) {
+                          nextSelections[catId] = sel;
+                          continue;
+                        }
+                        const matched = activeCoatingVariations.find((v) => v.id === sel.variationId);
+                        if (matched && isVariationApplicableToBrand(matched, nextBrandId)) {
+                          nextSelections[catId] = {
+                            ...sel,
+                            variationTitle: matched.title,
+                            appliedPrice: getVariationPriceForBrand(matched, nextBrandId),
+                          };
+                        } else {
+                          nextSelections[catId] = { included: true };
+                        }
+                      }
+                    }
+                    return {
+                      ...prev,
+                      brandId: nextBrandId,
+                      coatingSelections: nextSelections,
+                    };
+                  });
+                }}
                 className="w-full h-11 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] focus:border-[var(--lc-accent)]"
               >
                 <option value="">-- Choose an active brand --</option>
@@ -200,88 +276,231 @@ export function SingleBrandForm({
             />
           </div>
 
-          {/* Direct Amount Fields (No Checkboxes) */}
+          {/* Coating Categories (Dynamic Variation Selection or Legacy Fallback) */}
           <div className="pt-4 border-t border-[var(--lc-border)]">
             <h3 className="text-sm font-semibold text-[var(--lc-text)] mb-3">
-              Direct Lens Amount Fields
-            </h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              {(
-                [
-                  { key: 'arc', label: 'ARC' },
-                  { key: 'blucut', label: 'BLUCUT' },
-                  { key: 'blucutPremium', label: 'BLUCUT PREMIUM' },
-                  { key: 'photochrom', label: 'PHOTOCHROM' },
-                ] as const
-              ).map((item) => (
-                <div key={item.key}>
-                  <label
-                    htmlFor={`single-${item.key}`}
-                    className="block text-xs font-medium text-[var(--lc-text-muted)] mb-1.5"
-                  >
-                    {item.label} (₹)
-                  </label>
-                  <input
-                    id={`single-${item.key}`}
-                    type="text"
-                    inputMode="decimal"
-                    placeholder="0"
-                    value={column[item.key]}
-                    onChange={(e) => handleDecimalChange(item.key, e.target.value)}
-                    className="w-full h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] focus:border-[var(--lc-accent)]"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-
-          {/* Optional Lens Options (Checkboxes) */}
-          <div className="pt-4 border-t border-[var(--lc-border)]">
-            <h3 className="text-sm font-semibold text-[var(--lc-text)] mb-3">
-              Optional Lens Options
+              Coating &amp; Lens Options
             </h3>
             <div className="space-y-3">
-              {(
-                [
-                  { checkKey: 'uvChecked', amountKey: 'uvAmount', label: 'UV' },
-                  {
-                    checkKey: 'photochromPremiumChecked',
-                    amountKey: 'photochromPremiumAmount',
-                    label: 'PHOTOCHROM PREMIUM',
-                  },
-                  { checkKey: 'othersChecked', amountKey: 'othersAmount', label: 'OTHERS' },
-                ] as const
-              ).map((opt) => (
-                <div
-                  key={opt.checkKey}
-                  className="flex flex-col sm:flex-row sm:items-center gap-3 py-2 border-b border-[var(--lc-border)] last:border-b-0"
-                >
-                  <label className="inline-flex items-center gap-2.5 text-sm font-medium text-[var(--lc-text)] cursor-pointer min-w-[210px]">
-                    <input
-                      type="checkbox"
-                      checked={column[opt.checkKey]}
-                      onChange={(e) =>
-                        onUpdateColumn(column.columnId, (prev) => ({
-                          ...prev,
-                          [opt.checkKey]: e.target.checked,
-                        }))
-                      }
-                      className="w-4 h-4 rounded border-[var(--lc-border-strong)] bg-[var(--lc-input)] accent-[var(--lc-accent)] focus:ring-[var(--lc-accent)]"
-                    />
-                    <span>{opt.label}</span>
-                  </label>
-                  {column[opt.checkKey] && (
-                    <input
-                      type="text"
-                      inputMode="decimal"
-                      placeholder="Enter amount (₹)"
-                      value={column[opt.amountKey]}
-                      onChange={(e) => handleDecimalChange(opt.amountKey, e.target.value)}
-                      className="w-full sm:w-52 h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] focus:border-[var(--lc-accent)]"
-                    />
-                  )}
-                </div>
-              ))}
+              {activeCoatingCategories.map((cat) => {
+                const hasConfigured = coatingVariations.some((v) => v.categoryId === cat.id);
+                if (hasConfigured) {
+                  const sel = column.coatingSelections?.[cat.id];
+                  const included = Boolean(sel?.included);
+                  const applicable = activeCoatingVariations.filter(
+                    (v) => v.categoryId === cat.id && isVariationApplicableToBrand(v, column.brandId),
+                  );
+                  const selectedVar = sel?.variationId
+                    ? applicable.find((v) => v.id === sel.variationId)
+                    : undefined;
+                  const appliedPrice = selectedVar
+                    ? getVariationPriceForBrand(selectedVar, column.brandId)
+                    : null;
+
+                  return (
+                    <div
+                      key={cat.id}
+                      className="flex flex-col sm:flex-row sm:items-center gap-3 py-2 border-b border-[var(--lc-border)]"
+                    >
+                      <label className="inline-flex items-center gap-2.5 text-sm font-medium text-[var(--lc-text)] cursor-pointer min-w-[210px]">
+                        <input
+                          type="checkbox"
+                          checked={included}
+                          onChange={(e) => handleToggleCoatingInclude(cat.id, e.target.checked)}
+                          className="w-4 h-4 rounded border-[var(--lc-border-strong)] bg-[var(--lc-input)] accent-[var(--lc-accent)]"
+                        />
+                        <span>{cat.title}</span>
+                      </label>
+
+                      {included && (
+                        <div className="flex-1 flex flex-wrap items-center gap-2.5">
+                          {!column.brandId ? (
+                            <span className="text-xs text-[var(--lc-warn-text)] font-medium">
+                              Select a brand first
+                            </span>
+                          ) : applicable.length === 0 ? (
+                            <span className="text-xs text-[var(--lc-text-subtle)]">
+                              No active variations for this brand
+                            </span>
+                          ) : (
+                            <>
+                              <select
+                                aria-label={`${cat.title} variation`}
+                                value={sel?.variationId ?? ''}
+                                onChange={(e) => handleSelectCoatingVariation(cat.id, e.target.value)}
+                                className={`flex-1 min-w-[180px] h-10 px-3 rounded-lg border bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${
+                                  !selectedVar
+                                    ? 'border-amber-500'
+                                    : 'border-[var(--lc-border-strong)]'
+                                }`}
+                              >
+                                <option value="">Select Variation</option>
+                                {applicable.map((v) => (
+                                  <option key={v.id} value={v.id}>
+                                    {v.title} — {formatCurrency(getVariationPriceForBrand(v, column.brandId))}
+                                  </option>
+                                ))}
+                              </select>
+                              {appliedPrice !== null ? (
+                                <span className="font-mono-tabular text-sm font-bold text-[var(--lc-accent-text)]">
+                                  {formatCurrency(appliedPrice)}
+                                </span>
+                              ) : (
+                                <span className="text-xs font-medium text-amber-600 dark:text-amber-300">
+                                  Selection required
+                                </span>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                }
+
+                // Legacy / Manual-entry fallback only when NO variations exist AND manual pricing is allowed
+                if (!isCategoryManualPricingAllowed(cat)) {
+                  return (
+                    <div
+                      key={cat.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 py-2 border-b border-[var(--lc-border)]"
+                    >
+                      <span className="text-sm font-medium text-[var(--lc-text)] break-words">
+                        {cat.title}
+                      </span>
+                      <span className="text-xs text-[var(--lc-text-subtle)] italic">
+                        Not configured
+                      </span>
+                    </div>
+                  );
+                }
+
+                if (
+                  cat.legacyKey === 'arc' ||
+                  cat.legacyKey === 'blucut' ||
+                  cat.legacyKey === 'blucutPremium' ||
+                  cat.legacyKey === 'photochrom'
+                ) {
+                  const legacyKey = cat.legacyKey;
+                  return (
+                    <div
+                      key={cat.id}
+                      className="flex flex-col sm:flex-row sm:items-center gap-3 py-2 border-b border-[var(--lc-border)]"
+                    >
+                      <label
+                        htmlFor={`single-${legacyKey}`}
+                        className="text-sm font-medium text-[var(--lc-text)] min-w-[210px]"
+                      >
+                        {cat.title} (₹)
+                      </label>
+                      <input
+                        id={`single-${legacyKey}`}
+                        type="text"
+                        inputMode="decimal"
+                        placeholder="0"
+                        value={column[legacyKey]}
+                        onChange={(e) => handleDecimalChange(legacyKey, e.target.value)}
+                        className="w-full sm:w-52 h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+                      />
+                    </div>
+                  );
+                }
+
+                if (cat.legacyKey === 'uv' || cat.legacyKey === 'photochromPremium') {
+                  const checkKey = cat.legacyKey === 'uv' ? 'uvChecked' : 'photochromPremiumChecked';
+                  const amountKey = cat.legacyKey === 'uv' ? 'uvAmount' : 'photochromPremiumAmount';
+                  return (
+                    <div
+                      key={cat.id}
+                      className="flex flex-col sm:flex-row sm:items-center gap-3 py-2 border-b border-[var(--lc-border)]"
+                    >
+                      <label className="inline-flex items-center gap-2.5 text-sm font-medium text-[var(--lc-text)] cursor-pointer min-w-[210px]">
+                        <input
+                          type="checkbox"
+                          checked={column[checkKey]}
+                          onChange={(e) =>
+                            onUpdateColumn(column.columnId, (prev) => ({
+                              ...prev,
+                              [checkKey]: e.target.checked,
+                            }))
+                          }
+                          className="w-4 h-4 rounded border-[var(--lc-border-strong)] bg-[var(--lc-input)] accent-[var(--lc-accent)]"
+                        />
+                        <span>{cat.title}</span>
+                      </label>
+                      {column[checkKey] && (
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          placeholder="Enter amount (₹)"
+                          value={column[amountKey]}
+                          onChange={(e) => handleDecimalChange(amountKey, e.target.value)}
+                          className="w-full sm:w-52 h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+                        />
+                      )}
+                    </div>
+                  );
+                }
+
+                // Custom category with manual pricing enabled & no configured variations
+                const customSel = column.coatingSelections?.[cat.id];
+                const customIncluded = Boolean(customSel?.included);
+                return (
+                  <div
+                    key={cat.id}
+                    className="flex flex-col sm:flex-row sm:items-center gap-3 py-2 border-b border-[var(--lc-border)]"
+                  >
+                    <label className="inline-flex items-center gap-2.5 text-sm font-medium text-[var(--lc-text)] cursor-pointer min-w-[210px]">
+                      <input
+                        type="checkbox"
+                        checked={customIncluded}
+                        onChange={(e) => handleToggleCoatingInclude(cat.id, e.target.checked)}
+                        className="w-4 h-4 rounded border-[var(--lc-border-strong)] bg-[var(--lc-input)] accent-[var(--lc-accent)]"
+                      />
+                      <span className="break-words">{cat.title}</span>
+                    </label>
+                    {customIncluded && (
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        aria-label={`${cat.title} amount`}
+                        placeholder="0"
+                        value={customSel?.manualAmount ?? ''}
+                        onChange={(e) => handleManualCoatingAmount(cat.id, e.target.value)}
+                        className="w-full sm:w-52 h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+                      />
+                    )}
+                  </div>
+                );
+              })}
+
+              {/* OTHERS (Always preserved) */}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-3 py-2">
+                <label className="inline-flex items-center gap-2.5 text-sm font-medium text-[var(--lc-text)] cursor-pointer min-w-[210px]">
+                  <input
+                    type="checkbox"
+                    checked={column.othersChecked}
+                    onChange={(e) =>
+                      onUpdateColumn(column.columnId, (prev) => ({
+                        ...prev,
+                        othersChecked: e.target.checked,
+                      }))
+                    }
+                    className="w-4 h-4 rounded border-[var(--lc-border-strong)] bg-[var(--lc-input)] accent-[var(--lc-accent)]"
+                  />
+                  <span>OTHERS</span>
+                </label>
+                {column.othersChecked && (
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    placeholder="Enter amount (₹)"
+                    value={column.othersAmount}
+                    onChange={(e) => handleDecimalChange('othersAmount', e.target.value)}
+                    className="w-full sm:w-52 h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+                  />
+                )}
+              </div>
             </div>
           </div>
 

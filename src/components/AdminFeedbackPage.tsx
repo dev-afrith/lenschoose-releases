@@ -7,7 +7,7 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import { Check, Clock, Search } from 'lucide-react';
+import { ArrowLeft, Check, Clock, Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
@@ -17,6 +17,13 @@ import type {
   FeedbackStatus,
   FeedbackSubmission,
 } from '../types/lenschoose';
+
+interface AdminFeedbackPageProps {
+  initialFeedbackId?: string | null;
+  onClearInitialFeedback?: () => void;
+  onBack?: () => void;
+  registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
+}
 
 const CATEGORIES: ('All' | FeedbackCategory)[] = [
   'All',
@@ -75,7 +82,12 @@ function formatTs(ts: unknown): string {
   return 'Recently';
 }
 
-export function AdminFeedbackPage() {
+export function AdminFeedbackPage({
+  initialFeedbackId,
+  onClearInitialFeedback,
+  onBack,
+  registerBackHandler,
+}: AdminFeedbackPageProps = {}) {
   const { user, isActualAdmin, effectiveRole } = useAuth();
   const { confirmAsync } = useConfirm();
   const [items, setItems] = useState<FeedbackSubmission[]>([]);
@@ -123,6 +135,31 @@ export function AdminFeedbackPage() {
     });
     return () => unsub();
   }, [isActualAdmin]);
+
+  useEffect(() => {
+    if (!initialFeedbackId || items.length === 0) return;
+    const match = items.find((i) => i.id === initialFeedbackId);
+    if (match) {
+      setSelected(match);
+      setNextStatus(match.status);
+      setResponseText(match.adminResponse || '');
+      setDenialReason(match.denialReason || '');
+      setFeedbackMsg(null);
+      onClearInitialFeedback?.();
+    }
+  }, [initialFeedbackId, items, onClearInitialFeedback]);
+
+  useEffect(() => {
+    if (!registerBackHandler) return;
+    registerBackHandler(async () => {
+      if (selected) {
+        setSelected(null);
+        return true;
+      }
+      return false;
+    });
+    return () => registerBackHandler(null);
+  });
 
   const pendingCount = useMemo(
     () => items.filter((i) => i.status === 'Pending').length,
@@ -254,6 +291,8 @@ export function AdminFeedbackPage() {
             targetType: 'selected',
             recipientUids: [selected.uid],
             recipientCount: 1,
+            type: 'feedback_update',
+            feedbackId: selected.id,
             createdAt: nowTs,
           });
           batch.set(doc(db, 'notifications', notifRef.id, 'recipients', selected.uid), {
@@ -280,6 +319,8 @@ export function AdminFeedbackPage() {
                 title: notifTitle,
                 message: notifMessage,
                 recipientUids: [selected.uid],
+                type: 'feedback_update',
+                feedbackId: selected.id,
               }),
             }).catch(() => {});
           }

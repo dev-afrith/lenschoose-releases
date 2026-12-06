@@ -35,13 +35,21 @@ import {
   cacheBenefitImagesForOffline,
   isOfflineAuthorizationValid,
   loadOfflineSnapshot,
+  loadOfflineSnapshotAsync,
   saveOfflineSnapshot,
 } from '../lib/offlineCache';
 import {
   type ApprovalStatus,
   type BenefitImage,
   type Brand,
+  type CoatingCategory,
+  type CoatingVariation,
+  DEFAULT_COATING_CATEGORIES,
+  type LegacyCoatingKey,
+  mergeWithDefaultCoatingCategories,
   sortBrandsByPriority,
+  sortCoatingCategories,
+  sortCoatingVariations,
   type UserRole,
 } from '../types/lenschoose';
 
@@ -58,6 +66,10 @@ interface AuthContextValue {
   brands: Brand[];
   activeBrands: Brand[];
   benefits: BenefitImage[];
+  coatingCategories: CoatingCategory[];
+  activeCoatingCategories: CoatingCategory[];
+  coatingVariations: CoatingVariation[];
+  activeCoatingVariations: CoatingVariation[];
   dataLoading: boolean;
   signingIn: boolean;
   authError: string | null;
@@ -137,6 +149,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [previewAsUser, setPreviewAsUser] = useState(false);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [benefits, setBenefits] = useState<BenefitImage[]>([]);
+  const [coatingCategories, setCoatingCategories] = useState<CoatingCategory[]>(DEFAULT_COATING_CATEGORIES);
+  const [coatingVariations, setCoatingVariations] = useState<CoatingVariation[]>([]);
   const [dataLoading, setDataLoading] = useState(true);
   const [signingIn, setSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -150,8 +164,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const brandsRef = React.useRef<Brand[]>([]);
   const benefitsRef = React.useRef<BenefitImage[]>([]);
+  const categoriesRef = React.useRef<CoatingCategory[]>(DEFAULT_COATING_CATEGORIES);
+  const variationsRef = React.useRef<CoatingVariation[]>([]);
   const retryTimerRef = React.useRef<number | null>(null);
   const refreshInFlightRef = React.useRef<Promise<'synced' | 'offline'> | null>(null);
+  const serverSyncedBenefitsRef = React.useRef(false);
+  const serverSyncedCategoriesRef = React.useRef(false);
+  const serverSyncedVariationsRef = React.useRef(false);
 
   useEffect(() => {
     brandsRef.current = brands;
@@ -160,6 +179,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     benefitsRef.current = benefits;
   }, [benefits]);
+
+  useEffect(() => {
+    categoriesRef.current = coatingCategories;
+  }, [coatingCategories]);
+
+  useEffect(() => {
+    variationsRef.current = coatingVariations;
+  }, [coatingVariations]);
 
   useEffect(() => {
     if (Capacitor.isNativePlatform()) return;
@@ -261,24 +288,57 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setPreviewAsUser(false);
         setBrands([]);
         setBenefits([]);
+        setCoatingCategories(DEFAULT_COATING_CATEGORIES);
+        setCoatingVariations([]);
         setLastSyncedAt(null);
+        serverSyncedBenefitsRef.current = false;
+        serverSyncedCategoriesRef.current = false;
+        serverSyncedVariationsRef.current = false;
         setDataLoading(false);
         setAuthReady(true);
         return;
       }
 
+      serverSyncedBenefitsRef.current = false;
+      serverSyncedCategoriesRef.current = false;
+      serverSyncedVariationsRef.current = false;
       setUser(firebaseUser);
       setDataLoading(true);
 
-      // Hydrate last-known-good offline snapshot immediately while online verification runs
+      // Hydrate last-known-good offline snapshot immediately (sync localStorage + async IndexedDB)
       const cached = loadOfflineSnapshot(firebaseUser.uid);
       if (cached && isOfflineAuthorizationValid(cached)) {
         setIsActualAdmin(cached.isActualAdmin);
         setApprovalStatus(cached.approvalStatus);
         if (cached.brands.length > 0) setBrands(sortBrandsByPriority(cached.brands));
         if (cached.benefits.length > 0) setBenefits(cached.benefits);
+        if (cached.coatingCategories && cached.coatingCategories.length > 0) {
+          setCoatingCategories(mergeWithDefaultCoatingCategories(cached.coatingCategories));
+        }
+        if (cached.coatingVariations) setCoatingVariations(cached.coatingVariations);
         if (cached.lastSyncedAt > 0) setLastSyncedAt(cached.lastSyncedAt);
       }
+
+      void loadOfflineSnapshotAsync(firebaseUser.uid).then((idbSnap) => {
+        if (idbSnap && isOfflineAuthorizationValid(idbSnap)) {
+          if (idbSnap.brands.length > 0 && brandsRef.current.length === 0) {
+            setBrands(sortBrandsByPriority(idbSnap.brands));
+          }
+          if (idbSnap.benefits.length > 0 && !serverSyncedBenefitsRef.current) {
+            setBenefits(idbSnap.benefits);
+          }
+          if (
+            idbSnap.coatingCategories &&
+            idbSnap.coatingCategories.length > 0 &&
+            !serverSyncedCategoriesRef.current
+          ) {
+            setCoatingCategories(mergeWithDefaultCoatingCategories(idbSnap.coatingCategories));
+          }
+          if (idbSnap.coatingVariations && variationsRef.current.length === 0) {
+            setCoatingVariations(idbSnap.coatingVariations);
+          }
+        }
+      });
 
       try {
         setSyncStatus(navigator.onLine ? 'syncing' : 'offline');
@@ -345,6 +405,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (!isActualAdmin && approvalStatus !== 'approved') {
       setBrands([]);
       setBenefits([]);
+      setCoatingCategories(DEFAULT_COATING_CATEGORIES);
+      setCoatingVariations([]);
       setDataLoading(false);
       return;
     }
@@ -357,9 +419,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ? query(collection(db, 'benefitImages'))
       : query(collection(db, 'benefitImages'), where('isActive', '==', true));
 
+    const categoriesQuery = isActualAdmin
+      ? query(collection(db, 'coatingCategories'))
+      : query(collection(db, 'coatingCategories'), where('isActive', '==', true));
+
+    const variationsQuery = isActualAdmin
+      ? query(collection(db, 'coatingVariations'))
+      : query(collection(db, 'coatingVariations'), where('isActive', '==', true));
+
     let brandsLoaded = false;
     let benefitsLoaded = false;
-    const persistGoodSnapshot = async (nextBrands: Brand[], nextBenefits: BenefitImage[]) => {
+    const persistGoodSnapshot = async (
+      nextBrands: Brand[],
+      nextBenefits: BenefitImage[],
+      nextCategories: CoatingCategory[] = categoriesRef.current,
+      nextVariations: CoatingVariation[] = variationsRef.current,
+    ) => {
       if (!user) return;
       const now = Date.now();
       const cachedBenefits = await cacheBenefitImagesForOffline(nextBenefits);
@@ -375,6 +450,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         approvalStatus: isActualAdmin ? 'approved' : (approvalStatus ?? 'approved'),
         brands: nextBrands,
         benefits: cachedBenefits,
+        coatingCategories: nextCategories,
+        coatingVariations: nextVariations,
         lastSyncedAt: now,
         authVerifiedAt: now,
       });
@@ -465,6 +542,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         benefitsLoaded = true;
         checkLoaded();
         if (!snapshot.metadata.fromCache && list.length > 0) {
+          serverSyncedBenefitsRef.current = true;
           void persistGoodSnapshot(brandsRef.current, list);
         }
       },
@@ -480,9 +558,111 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       },
     );
 
+    const unsubCategories = onSnapshot(
+      categoriesQuery,
+      (snapshot) => {
+        if (snapshot.metadata.fromCache && serverSyncedCategoriesRef.current) {
+          return;
+        }
+        if (snapshot.empty) {
+          setCoatingCategories(mergeWithDefaultCoatingCategories([]));
+          return;
+        }
+        if (
+          snapshot.metadata.fromCache &&
+          categoriesRef.current.length > 0 &&
+          snapshot.docs.length < categoriesRef.current.length
+        ) {
+          // Do not let a partial local cache snapshot shrink the synced category list
+          return;
+        }
+        const list: CoatingCategory[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            title: String(data.title ?? ''),
+            legacyKey: (data.legacyKey as LegacyCoatingKey | null | undefined) ?? null,
+            sortOrder: Number(data.sortOrder ?? 0),
+            isActive: Boolean(data.isActive),
+            allowManualPricing:
+              typeof data.allowManualPricing === 'boolean' ? data.allowManualPricing : undefined,
+            createdBy: String(data.createdBy ?? ''),
+            createdAt: data.createdAt,
+            updatedAt: data.updatedAt,
+          };
+        });
+        const merged = mergeWithDefaultCoatingCategories(list);
+        if (!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+          serverSyncedCategoriesRef.current = true;
+        }
+        setCoatingCategories(merged);
+        if (!snapshot.metadata.fromCache && list.length > 0) {
+          void persistGoodSnapshot(brandsRef.current, benefitsRef.current, merged, variationsRef.current);
+        }
+      },
+      (error) => {
+        const kind = isQuotaOrNetworkError(error);
+        if (kind) {
+          setSyncStatus(kind === 'quota' ? 'quota-limited' : 'offline');
+        }
+      },
+    );
+
+    const unsubVariations = onSnapshot(
+      variationsQuery,
+      (snapshot) => {
+        if (snapshot.metadata.fromCache && serverSyncedVariationsRef.current) {
+          return;
+        }
+        if (snapshot.empty && variationsRef.current.length > 0 && snapshot.metadata.fromCache) {
+          return;
+        }
+        const list: CoatingVariation[] = sortCoatingVariations(
+          snapshot.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              categoryId: String(data.categoryId ?? ''),
+              title: String(data.title ?? ''),
+              price: Number(data.price ?? 0),
+              sortOrder:
+                typeof data.sortOrder === 'number' && Number.isFinite(data.sortOrder)
+                  ? data.sortOrder
+                  : undefined,
+              appliesToAllBrands: Boolean(data.appliesToAllBrands),
+              brandIds: Array.isArray(data.brandIds) ? data.brandIds.map(String) : [],
+              brandPriceOverrides:
+                data.brandPriceOverrides && typeof data.brandPriceOverrides === 'object'
+                  ? (data.brandPriceOverrides as Record<string, number>)
+                  : undefined,
+              isActive: Boolean(data.isActive),
+              createdBy: String(data.createdBy ?? ''),
+              createdAt: data.createdAt,
+              updatedAt: data.updatedAt,
+            };
+          }),
+        );
+        if (!snapshot.metadata.fromCache && !snapshot.metadata.hasPendingWrites) {
+          serverSyncedVariationsRef.current = true;
+        }
+        setCoatingVariations(list);
+        if (!snapshot.metadata.fromCache) {
+          void persistGoodSnapshot(brandsRef.current, benefitsRef.current, categoriesRef.current, list);
+        }
+      },
+      (error) => {
+        const kind = isQuotaOrNetworkError(error);
+        if (kind) {
+          setSyncStatus(kind === 'quota' ? 'quota-limited' : 'offline');
+        }
+      },
+    );
+
     return () => {
       unsubBrands();
       unsubBenefits();
+      unsubCategories();
+      unsubVariations();
     };
   }, [authReady, user, isActualAdmin, approvalStatus]);
 
@@ -532,10 +712,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         const benefitsQuery = nextIsAdmin
           ? query(collection(db, 'benefitImages'))
           : query(collection(db, 'benefitImages'), where('isActive', '==', true));
+        const categoriesQuery = nextIsAdmin
+          ? query(collection(db, 'coatingCategories'))
+          : query(collection(db, 'coatingCategories'), where('isActive', '==', true));
+        const variationsQuery = nextIsAdmin
+          ? query(collection(db, 'coatingVariations'))
+          : query(collection(db, 'coatingVariations'), where('isActive', '==', true));
 
-        const [brandsSnap, benefitsSnap] = await Promise.all([
+        const [brandsSnap, benefitsSnap, categoriesSnap, variationsSnap] = await Promise.all([
           getDocsFromServer(brandsQuery),
           getDocsFromServer(benefitsQuery),
+          getDocsFromServer(categoriesQuery),
+          getDocsFromServer(variationsQuery),
         ]);
 
         const nextBrands: Brand[] = brandsSnap.docs.map((d) => {
@@ -575,7 +763,62 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         });
         nextBenefits.sort((a, b) => a.sortOrder - b.sortOrder || a.title.localeCompare(b.title));
         const cachedBenefits = await cacheBenefitImagesForOffline(nextBenefits);
+        serverSyncedBenefitsRef.current = true;
         setBenefits(cachedBenefits);
+
+        const nextCategories: CoatingCategory[] = categoriesSnap && !categoriesSnap.empty
+          ? mergeWithDefaultCoatingCategories(
+              categoriesSnap.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  title: String(data.title ?? ''),
+                  legacyKey: (data.legacyKey as LegacyCoatingKey | null | undefined) ?? null,
+                  sortOrder: Number(data.sortOrder ?? 0),
+                  isActive: Boolean(data.isActive),
+                  allowManualPricing:
+                    typeof data.allowManualPricing === 'boolean'
+                      ? data.allowManualPricing
+                      : undefined,
+                  createdBy: String(data.createdBy ?? ''),
+                  createdAt: data.createdAt,
+                  updatedAt: data.updatedAt,
+                };
+              }),
+            )
+          : mergeWithDefaultCoatingCategories(categoriesRef.current);
+        serverSyncedCategoriesRef.current = true;
+        setCoatingCategories(nextCategories);
+
+        const nextVariations: CoatingVariation[] = variationsSnap
+          ? sortCoatingVariations(
+              variationsSnap.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  categoryId: String(data.categoryId ?? ''),
+                  title: String(data.title ?? ''),
+                  price: Number(data.price ?? 0),
+                  sortOrder:
+                    typeof data.sortOrder === 'number' && Number.isFinite(data.sortOrder)
+                      ? data.sortOrder
+                      : undefined,
+                  appliesToAllBrands: Boolean(data.appliesToAllBrands),
+                  brandIds: Array.isArray(data.brandIds) ? data.brandIds.map(String) : [],
+                  brandPriceOverrides:
+                    data.brandPriceOverrides && typeof data.brandPriceOverrides === 'object'
+                      ? (data.brandPriceOverrides as Record<string, number>)
+                      : undefined,
+                  isActive: Boolean(data.isActive),
+                  createdBy: String(data.createdBy ?? ''),
+                  createdAt: data.createdAt,
+                  updatedAt: data.updatedAt,
+                };
+              }),
+            )
+          : variationsRef.current;
+        serverSyncedVariationsRef.current = true;
+        setCoatingVariations(nextVariations);
 
         const now = Date.now();
         saveOfflineSnapshot({
@@ -587,6 +830,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           approvalStatus: nextApproval,
           brands: sortedBrands,
           benefits: cachedBenefits,
+          coatingCategories: nextCategories,
+          coatingVariations: nextVariations,
           lastSyncedAt: now,
           authVerifiedAt: now,
         });
@@ -701,6 +946,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [brands],
   );
 
+  const activeCoatingCategories = useMemo(
+    () => sortCoatingCategories(coatingCategories).filter((c) => c.isActive),
+    [coatingCategories],
+  );
+
+  const activeCoatingVariations = useMemo(
+    () => coatingVariations.filter((v) => v.isActive),
+    [coatingVariations],
+  );
+
   useEffect(() => {
     const handleOnline = () => {
       setIsOnline(true);
@@ -756,6 +1011,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     brands,
     activeBrands,
     benefits,
+    coatingCategories,
+    activeCoatingCategories,
+    coatingVariations,
+    activeCoatingVariations,
     dataLoading,
     signingIn,
     authError,

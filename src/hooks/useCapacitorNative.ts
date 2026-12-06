@@ -14,30 +14,28 @@ interface WindowWithSystemBars extends Window {
 interface UseCapacitorNativeProps {
   theme: LensThemeId;
   activeSection: AppSection;
-  setActiveSection: (section: AppSection) => void;
-  menuOpen?: boolean;
-  setMenuOpen?: (open: boolean) => void;
   calculatorStage?: CalculatorStage;
   onBackToEntry?: () => void;
   isConfirmOpen?: boolean;
   dismissConfirm?: () => void;
   tutorialOpen?: boolean;
   closeTutorial?: () => void;
+  onTryNestedBack?: () => Promise<boolean>;
+  onNavigateBackHistory?: () => boolean;
   onRequestExit?: () => void;
 }
 
 export function useCapacitorNative({
   theme,
   activeSection,
-  setActiveSection,
-  menuOpen,
-  setMenuOpen,
   calculatorStage,
   onBackToEntry,
   isConfirmOpen,
   dismissConfirm,
   tutorialOpen,
   closeTutorial,
+  onTryNestedBack,
+  onNavigateBackHistory,
   onRequestExit,
 }: UseCapacitorNativeProps) {
   // Configure Native Status Bar colors according to current LensChoose theme
@@ -66,51 +64,52 @@ export function useCapacitorNative({
     void setupStatusBar();
   }, [theme]);
 
-  // Handle Android Hardware Back Button
+  // Handle Android Hardware Back Button with full nested navigation stack priority
   useEffect(() => {
     if (!Capacitor.isNativePlatform()) return;
 
-    const handler = CapApp.addListener('backButton', ({ canGoBack }) => {
-      // If a global confirmation dialog is open, dismiss it first
-      if (isConfirmOpen && dismissConfirm) {
-        dismissConfirm();
-        return;
-      }
-
-      // If tutorial overlay is open, close it
-      if (tutorialOpen && closeTutorial) {
-        closeTutorial();
-        return;
-      }
-
-      // If full-screen navigation menu is open, close it first
-      if (menuOpen && setMenuOpen) {
-        setMenuOpen(false);
-        return;
-      }
-
-      // If user is currently viewing results, back returns to sheet/entry
-      if (calculatorStage === 'single-result' || calculatorStage === 'comparison-result') {
-        if (onBackToEntry) {
-          onBackToEntry();
+    const handler = CapApp.addListener('backButton', () => {
+      void (async () => {
+        // 1. Dismiss open global confirmation dialog
+        if (isConfirmOpen && dismissConfirm) {
+          dismissConfirm();
           return;
         }
-      }
 
-      // If user is in a sub-section (Benefits, Brands, Notifications, Settings), back returns to Calculator
-      if (activeSection !== 'calculate') {
-        setActiveSection('calculate');
-        return;
-      }
+        // 2. Close open tutorial overlay
+        if (tutorialOpen && closeTutorial) {
+          closeTutorial();
+          return;
+        }
 
-      // At root, check if browser history allows back, otherwise confirm app exit
-      if (canGoBack) {
-        window.history.back();
-      } else if (onRequestExit) {
-        onRequestExit();
-      } else {
-        void CapApp.exitApp();
-      }
+        // 3. Nested screen / enlarged image / edit form / subpage handler
+        if (onTryNestedBack && (await onTryNestedBack())) {
+          return;
+        }
+
+        // 4. Calculation Results -> return to Calculation Sheet with preserved values
+        if (
+          activeSection === 'calculate' &&
+          (calculatorStage === 'single-result' || calculatorStage === 'comparison-result')
+        ) {
+          if (onBackToEntry) {
+            onBackToEntry();
+            return;
+          }
+        }
+
+        // 5. Pop meaningful navigation history (Settings -> Brand Management -> Variations, etc.)
+        if (onNavigateBackHistory && onNavigateBackHistory()) {
+          return;
+        }
+
+        // 6. Root screen with no history -> confirm Exit without signing out
+        if (onRequestExit) {
+          onRequestExit();
+        } else {
+          void CapApp.exitApp();
+        }
+      })();
     });
 
     return () => {
@@ -118,15 +117,14 @@ export function useCapacitorNative({
     };
   }, [
     activeSection,
-    setActiveSection,
-    menuOpen,
-    setMenuOpen,
     calculatorStage,
     onBackToEntry,
     isConfirmOpen,
     dismissConfirm,
     tutorialOpen,
     closeTutorial,
+    onTryNestedBack,
+    onNavigateBackHistory,
     onRequestExit,
   ]);
 }

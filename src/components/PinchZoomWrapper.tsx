@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 
 interface PinchZoomWrapperProps {
   children: ReactNode;
+  onZoomStateChange?: (zoomed: boolean) => void;
 }
 
 const MIN_SCALE = 1;
@@ -21,7 +22,7 @@ function getTouchMidpoint(t1: React.Touch, t2: React.Touch): { x: number; y: num
   };
 }
 
-export function PinchZoomWrapper({ children }: PinchZoomWrapperProps) {
+export function PinchZoomWrapper({ children, onZoomStateChange }: PinchZoomWrapperProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -159,9 +160,14 @@ export function PinchZoomWrapper({ children }: PinchZoomWrapperProps) {
 
   const isZoomed = scale > 1.02;
 
+  useEffect(() => {
+    onZoomStateChange?.(isZoomed);
+  }, [isZoomed, onZoomStateChange]);
+
   return (
     <div
       ref={containerRef}
+      data-lc-pinch-zoomed={isZoomed ? 'true' : 'false'}
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
@@ -186,7 +192,7 @@ export function PinchZoomWrapper({ children }: PinchZoomWrapperProps) {
         <button
           type="button"
           onClick={resetPinchZoom}
-          className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-[var(--lc-accent)] text-white text-xs font-semibold shadow-lg hover:bg-[var(--lc-accent-hover)] transition-colors"
+          className="fixed bottom-20 right-4 z-40 inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-[var(--lc-accent)] text-white text-xs font-semibold shadow-lg hover:bg-[var(--lc-accent-hover)] transition-colors"
         >
           <RotateCcw className="w-3.5 h-3.5" />
           <span>Reset Zoom ({scale.toFixed(1)}x)</span>

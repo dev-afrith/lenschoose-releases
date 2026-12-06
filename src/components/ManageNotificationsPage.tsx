@@ -19,7 +19,7 @@ import {
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
-import { BOOTSTRAPPED_ADMIN_EMAIL, db } from '../lib/firebase';
+import { db } from '../lib/firebase';
 import type {
   ApprovalStatus,
   NotificationRecord,
@@ -75,14 +75,18 @@ export function ManageNotificationsPage() {
   const [selectedHistoryItem, setSelectedHistoryItem] = useState<NotificationRecord | null>(null);
   const [detailRecipients, setDetailRecipients] = useState<NotificationRecipient[]>([]);
 
-  // Load all approved users (including admins) for targeting
+  // Load all approved users (including admins) for targeting using authoritative /admins/{uid}
   useEffect(() => {
     if (!isActualAdmin) return;
-    const unsub = onSnapshot(query(collection(db, 'users')), (snap) => {
+    let adminUidSet = new Set<string>();
+    const unsubAdmins = onSnapshot(query(collection(db, 'admins')), (admSnap) => {
+      adminUidSet = new Set(admSnap.docs.map((a) => a.id));
+    });
+    const unsubUsers = onSnapshot(query(collection(db, 'users')), (snap) => {
       const list: UserProfile[] = snap.docs
         .map((d) => {
           const data = d.data();
-          const isAdm = data.role === 'admin' || data.email === BOOTSTRAPPED_ADMIN_EMAIL;
+          const isAdm = adminUidSet.has(d.id) || data.role === 'admin';
           const status: ApprovalStatus = isAdm
             ? 'approved'
             : ((data.approvalStatus as ApprovalStatus | undefined) ?? 'approved');
@@ -99,7 +103,10 @@ export function ManageNotificationsPage() {
         .sort((a, b) => a.displayName.localeCompare(b.displayName));
       setApprovedUsers(list);
     });
-    return () => unsub();
+    return () => {
+      unsubAdmins();
+      unsubUsers();
+    };
   }, [isActualAdmin]);
 
   // Load sent notifications history in real time
