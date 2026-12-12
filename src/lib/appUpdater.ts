@@ -48,7 +48,13 @@ export interface AppUpdaterPluginInterface {
 export const UPDATE_METADATA_URL =
   'https://github.com/dev-afrith/lenschoose-releases/releases/latest/download/version.json';
 
+export const MIRROR_UPDATE_METADATA_URL =
+  'https://lenschoose-notifications.afrith15.workers.dev/releases/latest/download/version.json';
+
 export const ALLOWED_APK_URL_PREFIX = 'https://github.com/dev-afrith/lenschoose-releases/';
+
+export const MIRROR_APK_URL_PREFIX =
+  'https://lenschoose-notifications.afrith15.workers.dev/releases/latest/download/';
 
 export const AppUpdater = registerPlugin<AppUpdaterPluginInterface>('AppUpdater');
 

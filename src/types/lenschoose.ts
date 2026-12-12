@@ -127,6 +127,7 @@ export interface UserProfile {
   displayName: string;
   photoURL?: string;
   theme?: string;
+  showLastActive?: boolean;
   role: UserRole;
   approvalStatus?: ApprovalStatus;
   createdAt?: unknown;

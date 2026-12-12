@@ -3,9 +3,31 @@ import {
   ALLOWED_APK_URL_PREFIX,
   AppUpdater,
   isAndroidNative,
+  MIRROR_APK_URL_PREFIX,
+  MIRROR_UPDATE_METADATA_URL,
   UPDATE_METADATA_URL,
   type AppVersionInfo,
 } from '../lib/appUpdater';
+
+function isDnsOrNetworkError(error: unknown): boolean {
+  const msg = (error instanceof Error ? error.message : String(error ?? '')).toLowerCase();
+  return (
+    msg.includes('unable to resolve host') ||
+    msg.includes('unknownhostexception') ||
+    msg.includes('no address associated with hostname') ||
+    msg.includes('failed to connect') ||
+    msg.includes('timeout') ||
+    msg.includes('network')
+  );
+}
+
+function formatUpdateError(error: unknown, fallback: string): string {
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  if (isDnsOrNetworkError(error)) {
+    return 'Network or DNS error while reaching the update server. Please check your internet connection or switch DNS/Wi-Fi and retry.';
+  }
+  return msg || fallback;
+}
 
 export interface RemoteReleaseInfo {
   versionCode: number;
@@ -83,9 +105,17 @@ export function useAppUpdate() {
           return;
         }
 
-        const data = (await AppUpdater.fetchUpdateMetadata({
-          url: `${UPDATE_METADATA_URL}?t=${Date.now()}`,
-        })) as Partial<RemoteReleaseInfo>;
+        let data: Partial<RemoteReleaseInfo>;
+        try {
+          data = (await AppUpdater.fetchUpdateMetadata({
+            url: `${UPDATE_METADATA_URL}?t=${Date.now()}`,
+          })) as Partial<RemoteReleaseInfo>;
+        } catch (primaryErr) {
+          if (!isDnsOrNetworkError(primaryErr)) throw primaryErr;
+          data = (await AppUpdater.fetchUpdateMetadata({
+            url: `${MIRROR_UPDATE_METADATA_URL}?t=${Date.now()}`,
+          })) as Partial<RemoteReleaseInfo>;
+        }
 
         if (
           typeof data.versionCode !== 'number' ||
@@ -132,7 +162,7 @@ export function useAppUpdate() {
             setErrorMessage('Unable to reach the update server. Please check your internet connection and try again.');
           } else {
             setErrorMessage(
-              error instanceof Error ? error.message : 'Unable to check for updates right now.',
+              formatUpdateError(error, 'Unable to check for updates right now.'),
             );
           }
         }
@@ -165,11 +195,28 @@ export function useAppUpdate() {
       });
 
       try {
-        const result = await AppUpdater.downloadAndVerifyApk({
-          url: release.apkUrl,
-          expectedSha256: release.sha256,
-          expectedVersionCode: release.versionCode,
-        });
+        let result;
+        const attemptDownload = async (url: string) =>
+          AppUpdater.downloadAndVerifyApk({
+            url,
+            expectedSha256: release.sha256,
+            expectedVersionCode: release.versionCode,
+          });
+
+        try {
+          result = await attemptDownload(release.apkUrl);
+        } catch (firstErr) {
+          if (!isDnsOrNetworkError(firstErr)) throw firstErr;
+          await new Promise((r) => window.setTimeout(r, 1200));
+          try {
+            result = await attemptDownload(release.apkUrl);
+          } catch (retryErr) {
+            if (!isDnsOrNetworkError(retryErr)) throw retryErr;
+            const fileName = release.apkUrl.split('/').pop() || '';
+            if (!/^LensChoose-v[0-9.]+\.apk$/.test(fileName)) throw retryErr;
+            result = await attemptDownload(`${MIRROR_APK_URL_PREFIX}${fileName}`);
+          }
+        }
 
         downloadedFileRef.current = result.filePath;
         setProgress(100);
@@ -184,7 +231,7 @@ export function useAppUpdate() {
       } catch (error) {
         setStage('error');
         setErrorMessage(
-          error instanceof Error ? error.message : 'Update download or verification failed.',
+          formatUpdateError(error, 'Update download or verification failed.'),
         );
       } finally {
         await listener.remove();

@@ -6,6 +6,7 @@ import { useConfirm } from '../context/ConfirmationContext';
 import type { UpdateStage } from '../hooks/useAppUpdate';
 import type { AppVersionInfo } from '../lib/appUpdater';
 import {
+  auth,
   db,
   handleFirestoreError,
   OperationType,
@@ -63,6 +64,8 @@ export function AdminSettings(props: AdminSettingsProps) {
   const {
     user,
     isActualAdmin,
+    showLastActive,
+    updateShowLastActive,
   } = useAuth();
   const { confirmAsync } = useConfirm();
 
@@ -101,6 +104,7 @@ export function AdminSettings(props: AdminSettingsProps) {
             displayName: String(data.displayName ?? 'Staff Member'),
             photoURL: typeof data.photoURL === 'string' ? data.photoURL : '',
             theme: typeof data.theme === 'string' ? data.theme : undefined,
+            showLastActive: typeof data.showLastActive === 'boolean' ? data.showLastActive : true,
             role: (data.role === 'admin' ? 'admin' : 'user') as UserRole,
             approvalStatus: (data.approvalStatus as ApprovalStatus | undefined) ?? 'approved',
             createdAt: data.createdAt,
@@ -332,6 +336,26 @@ export function AdminSettings(props: AdminSettingsProps) {
             approvalStatus: nextStatus,
             updatedAt: serverTimestamp(),
           });
+          if (nextStatus === 'approved') {
+            const workerUrl = import.meta.env.VITE_FCM_WORKER_URL as string | undefined;
+            if (workerUrl && auth.currentUser) {
+              void auth.currentUser
+                .getIdToken()
+                .then((idToken) =>
+                  fetch(`${workerUrl.replace(/\/$/, '')}/notify-staff-approval`, {
+                    method: 'POST',
+                    headers: {
+                      Authorization: `Bearer ${idToken}`,
+                      'Content-Type': 'application/json',
+                    },
+                    body: JSON.stringify({ staffUid: staff.uid }),
+                  }),
+                )
+                .catch(() => {
+                  // Hourly Worker fallback handles approval notifications if immediate call fails/offline
+                });
+            }
+          }
           const verb =
             nextStatus === 'approved'
               ? isRestore
@@ -508,6 +532,31 @@ export function AdminSettings(props: AdminSettingsProps) {
           </div>
         </div>
 
+        <div className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-2xl p-3.5 sm:p-4 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <div className="text-xs font-semibold text-[var(--lc-text)]">Show my last active</div>
+            <div className="text-[11px] text-[var(--lc-text-muted)]">
+              Allow other administrators to view your last active timestamp.
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={showLastActive}
+            aria-label="Show my last active"
+            onClick={() => void updateShowLastActive(!showLastActive)}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
+              showLastActive ? 'bg-[var(--lc-accent)]' : 'bg-[var(--lc-border-strong)]'
+            }`}
+          >
+            <span
+              className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                showLastActive ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
+
         {actionFeedback && (
           <div
             role={actionFeedback.type === 'error' ? 'alert' : 'status'}
@@ -608,7 +657,9 @@ export function AdminSettings(props: AdminSettingsProps) {
                         {expanded && (
                           <div className="px-3.5 py-2.5 border-t border-[var(--lc-border)] bg-[var(--lc-surface)]/70 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--lc-text-muted)]">
                             <span className="font-mono break-all">UID: {admin.uid}</span>
-                            <span>Last active: {formatDate(admin.updatedAt)}</span>
+                            {admin.showLastActive !== false && (
+                              <span>Last active: {formatDate(admin.updatedAt)}</span>
+                            )}
                           </div>
                         )}
                       </div>
@@ -819,12 +870,15 @@ export function AdminSettings(props: AdminSettingsProps) {
                   {formatDate(selectedStaffDetails.createdAt)}
                 </span>
               </div>
-              <div className="p-3 flex items-center justify-between gap-3">
-                <span className="text-[var(--lc-text-subtle)]">Last Activity</span>
-                <span className="text-[var(--lc-text)]">
-                  {formatDate(selectedStaffDetails.updatedAt)}
-                </span>
-              </div>
+              {(!adminRecords.some((a) => a.uid === selectedStaffDetails.uid) ||
+                selectedStaffDetails.showLastActive !== false) && (
+                <div className="p-3 flex items-center justify-between gap-3">
+                  <span className="text-[var(--lc-text-subtle)]">Last Activity</span>
+                  <span className="text-[var(--lc-text)]">
+                    {formatDate(selectedStaffDetails.updatedAt)}
+                  </span>
+                </div>
+              )}
               <div className="p-3 flex items-center justify-between gap-3">
                 <span className="text-[var(--lc-text-subtle)]">Theme Preference</span>
                 <span className="text-[var(--lc-text)] capitalize">

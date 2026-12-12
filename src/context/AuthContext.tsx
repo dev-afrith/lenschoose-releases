@@ -2,9 +2,13 @@ import React, { createContext, useContext, useEffect, useMemo, useState } from '
 import { Capacitor } from '@capacitor/core';
 import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
 import {
+  browserLocalPersistence,
   getRedirectResult,
   GoogleAuthProvider,
+  indexedDBLocalPersistence,
+  inMemoryPersistence,
   onAuthStateChanged,
+  setPersistence,
   signInWithCredential,
   signInWithPopup,
   signInWithRedirect,
@@ -83,6 +87,10 @@ interface AuthContextValue {
   refreshData: () => Promise<'synced' | 'offline'>;
   logout: () => Promise<void>;
   updateThemePreference: (theme: string) => Promise<void>;
+  showLastActive: boolean;
+  updateShowLastActive: (enabled: boolean) => Promise<void>;
+  mutateCoatingCategoriesLocal: (updater: (prev: CoatingCategory[]) => CoatingCategory[]) => void;
+  mutateCoatingVariationsLocal: (updater: (prev: CoatingVariation[]) => CoatingVariation[]) => void;
 }
 
 function formatAuthError(error: unknown): string {
@@ -107,6 +115,12 @@ function formatAuthError(error: unknown): string {
   if (lower.includes('unauthorized-domain')) {
     return 'This web domain is not authorized for Google Sign-In in Firebase Console.';
   }
+  if (lower.includes('popup-blocked')) {
+    return 'Browser blocked the Google Sign-In popup. Please allow popups for this site and try again.';
+  }
+  if (lower.includes('web-storage-unsupported') || lower.includes('operation-not-supported-in-this-environment')) {
+    return 'Browser storage or third-party cookies are restricted on this device. Enable site cookies/storage or try another browser.';
+  }
   if (lower.includes('invalid-credential') || lower.includes('developer_error')) {
     return 'Google Sign-In configuration mismatch. Please verify Firebase OAuth and SHA-1 settings.';
   }
@@ -119,6 +133,15 @@ function isIOSStandalonePWA(): boolean {
   const isIOS = /iPad|iPhone|iPod/.test(nav.userAgent) || (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1);
   const isStandalone = nav.standalone === true || window.matchMedia?.('(display-mode: standalone)').matches;
   return Boolean(isIOS && isStandalone);
+}
+
+function formatFirebaseSyncError(error: unknown): string {
+  const code = String((error as { code?: string } | null)?.code ?? '').trim();
+  const msg = error instanceof Error ? error.message : String(error ?? 'Unable to sync right now.');
+  if (code && !msg.toLowerCase().includes(code.toLowerCase())) {
+    return `[${code}] ${msg}`;
+  }
+  return msg;
 }
 
 function isQuotaOrNetworkError(error: unknown): 'quota' | 'network' | null {
@@ -146,6 +169,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [isActualAdmin, setIsActualAdmin] = useState(false);
   const [approvalStatus, setApprovalStatus] = useState<ApprovalStatus | null>(null);
+  const [showLastActive, setShowLastActive] = useState(true);
   const [previewAsUser, setPreviewAsUser] = useState(false);
   const [brands, setBrands] = useState<Brand[]>([]);
   const [benefits, setBenefits] = useState<BenefitImage[]>([]);
@@ -250,6 +274,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setApprovalStatus(initialApproval);
     } else {
       const existingData = existingUser.data();
+      const persistedShowLastActive =
+        typeof existingData.showLastActive === 'boolean' ? existingData.showLastActive : true;
+      setShowLastActive(persistedShowLastActive);
       const currentApproval: ApprovalStatus = adminStatus
         ? 'approved'
         : (existingData.approvalStatus as ApprovalStatus | undefined) ?? 'approved';
@@ -266,7 +293,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             displayName: safeName,
             email: safeEmail,
             photoURL: nextPhoto,
-            updatedAt: serverTimestamp(),
+            ...(persistedShowLastActive ? { updatedAt: serverTimestamp() } : {}),
           },
           { merge: true },
         );
@@ -375,6 +402,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsubProfile = onSnapshot(
       doc(db, 'users', user.uid),
       (snap) => {
+        if (snap.exists()) {
+          const snapData = snap.data();
+          if (typeof snapData.showLastActive === 'boolean') {
+            setShowLastActive(snapData.showLastActive);
+          }
+        }
         if (isActualAdmin) {
           setApprovalStatus('approved');
           return;
@@ -561,7 +594,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsubCategories = onSnapshot(
       categoriesQuery,
       (snapshot) => {
-        if (snapshot.metadata.fromCache && serverSyncedCategoriesRef.current) {
+        if (
+          snapshot.metadata.fromCache &&
+          !snapshot.metadata.hasPendingWrites &&
+          serverSyncedCategoriesRef.current
+        ) {
           return;
         }
         if (snapshot.empty) {
@@ -570,6 +607,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         if (
           snapshot.metadata.fromCache &&
+          !snapshot.metadata.hasPendingWrites &&
           categoriesRef.current.length > 0 &&
           snapshot.docs.length < categoriesRef.current.length
         ) {
@@ -611,10 +649,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsubVariations = onSnapshot(
       variationsQuery,
       (snapshot) => {
-        if (snapshot.metadata.fromCache && serverSyncedVariationsRef.current) {
+        if (
+          snapshot.metadata.fromCache &&
+          !snapshot.metadata.hasPendingWrites &&
+          serverSyncedVariationsRef.current
+        ) {
           return;
         }
-        if (snapshot.empty && variationsRef.current.length > 0 && snapshot.metadata.fromCache) {
+        if (
+          snapshot.empty &&
+          variationsRef.current.length > 0 &&
+          snapshot.metadata.fromCache &&
+          !snapshot.metadata.hasPendingWrites
+        ) {
           return;
         }
         const list: CoatingVariation[] = sortCoatingVariations(
@@ -684,19 +731,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const run = (async (): Promise<'synced' | 'offline'> => {
       setSyncStatus('syncing');
       try {
-        const [adminSnap, userSnap] = await Promise.all([
-          getDocFromServer(doc(db, 'admins', user.uid)).catch(() => null),
+        const [adminRes, userRes] = await Promise.allSettled([
+          getDocFromServer(doc(db, 'admins', user.uid)),
           getDocFromServer(doc(db, 'users', user.uid)),
         ]);
 
-        const nextIsAdmin = Boolean(adminSnap?.exists());
+        const adminSnap = adminRes.status === 'fulfilled' ? adminRes.value : null;
+        const userSnap = userRes.status === 'fulfilled' ? userRes.value : null;
+        if (adminRes.status === 'rejected' && userRes.status === 'rejected') {
+          throw adminRes.reason;
+        }
+
+        const nextIsAdmin = adminSnap ? adminSnap.exists() : isActualAdmin;
         setIsActualAdmin(nextIsAdmin);
 
         const nextApproval: ApprovalStatus = nextIsAdmin
           ? 'approved'
-          : userSnap.exists()
+          : userSnap && userSnap.exists()
             ? ((userSnap.data().approvalStatus as ApprovalStatus | undefined) ?? 'approved')
-            : 'pending';
+            : approvalStatus ?? 'pending';
         setApprovalStatus(nextApproval);
 
         if (!nextIsAdmin && nextApproval !== 'approved') {
@@ -719,12 +772,34 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           ? query(collection(db, 'coatingVariations'))
           : query(collection(db, 'coatingVariations'), where('isActive', '==', true));
 
-        const [brandsSnap, benefitsSnap, categoriesSnap, variationsSnap] = await Promise.all([
+        const [brandsRes, benefitsRes, categoriesRes, variationsRes] = await Promise.allSettled([
           getDocsFromServer(brandsQuery),
           getDocsFromServer(benefitsQuery),
           getDocsFromServer(categoriesQuery),
           getDocsFromServer(variationsQuery),
         ]);
+
+        if (brandsRes.status === 'rejected') {
+          console.error('refreshData brands fetch failed:', brandsRes.reason);
+          throw brandsRes.reason;
+        }
+        if (benefitsRes.status === 'rejected') {
+          console.error('refreshData benefits fetch failed:', benefitsRes.reason);
+          throw benefitsRes.reason;
+        }
+        if (categoriesRes.status === 'rejected') {
+          console.error('refreshData categories fetch failed:', categoriesRes.reason);
+          throw categoriesRes.reason;
+        }
+        if (variationsRes.status === 'rejected') {
+          console.error('refreshData variations fetch failed:', variationsRes.reason);
+          throw variationsRes.reason;
+        }
+
+        const brandsSnap = brandsRes.value;
+        const benefitsSnap = benefitsRes.value;
+        const categoriesSnap = categoriesRes.value;
+        const variationsSnap = variationsRes.value;
 
         const nextBrands: Brand[] = brandsSnap.docs.map((d) => {
           const data = d.data();
@@ -845,7 +920,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           return 'offline';
         }
         setSyncStatus(kind === 'quota' ? 'quota-limited' : 'error');
-        throw err;
+        throw new Error(formatFirebaseSyncError(err));
       } finally {
         refreshInFlightRef.current = null;
       }
@@ -866,17 +941,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           result = await FirebaseAuthentication.signInWithGoogle({ useCredentialManager: true });
         } catch (nativeErr) {
           const msg = (nativeErr instanceof Error ? nativeErr.message : String(nativeErr)).toLowerCase();
-          const isCancelled = msg.includes('cancel') || msg.includes('12501');
-          const shouldFallback =
-            !isCancelled &&
-            (msg.includes('nocredential') ||
-              msg.includes('no credential') ||
-              msg.includes('getcredential') ||
-              msg.includes('credential manager'));
-          if (!shouldFallback) {
+          const isCancelled =
+            msg.includes('cancel') ||
+            msg.includes('12501') ||
+            msg.includes('16');
+          if (isCancelled) {
             throw nativeErr;
           }
-          // Fallback to legacy GoogleSignInClient on older tablets or when Credential Manager has no cached credential
+          // Fallback to legacy GoogleSignInClient on older/non-Credential-Manager Android tablets
           result = await FirebaseAuthentication.signInWithGoogle({ useCredentialManager: false });
         }
 
@@ -886,21 +958,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         }
         const credential = GoogleAuthProvider.credential(idToken);
         await signInWithCredential(auth, credential);
-      } else if (isIOSStandalonePWA()) {
-        await signInWithRedirect(auth, googleProvider);
       } else {
+        // Ensure web persistence is settled before initiating Google Sign-In (prevents laptop multi-device race/storage failures)
         try {
-          await signInWithPopup(auth, googleProvider);
-        } catch (popupErr) {
-          const code = (popupErr as { code?: string } | null)?.code ?? '';
-          if (
-            code === 'auth/popup-blocked' ||
-            code === 'auth/operation-not-supported-in-this-environment'
-          ) {
-            await signInWithRedirect(auth, googleProvider);
-            return;
+          await setPersistence(auth, browserLocalPersistence);
+        } catch {
+          try {
+            await setPersistence(auth, indexedDBLocalPersistence);
+          } catch {
+            await setPersistence(auth, inMemoryPersistence).catch(() => undefined);
           }
-          throw popupErr;
+        }
+        if (isIOSStandalonePWA()) {
+          await signInWithRedirect(auth, googleProvider);
+        } else {
+          try {
+            await signInWithPopup(auth, googleProvider);
+          } catch (popupErr) {
+            const code = (popupErr as { code?: string } | null)?.code ?? '';
+            if (
+              code === 'auth/popup-blocked' ||
+              code === 'auth/operation-not-supported-in-this-environment'
+            ) {
+              await signInWithRedirect(auth, googleProvider);
+              return;
+            }
+            throw popupErr;
+          }
         }
       }
     } catch (error) {
@@ -930,12 +1014,40 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         doc(db, 'users', user.uid),
         {
           theme: newTheme,
-          updatedAt: serverTimestamp(),
+          ...(showLastActive ? { updatedAt: serverTimestamp() } : {}),
         },
         { merge: true },
       );
     } catch (error) {
       console.error('Failed to sync theme preference:', error);
+    }
+  };
+
+  const updateShowLastActive = async (enabled: boolean) => {
+    setShowLastActive(enabled);
+    if (!user) return;
+    try {
+      const userRef = doc(db, 'users', user.uid);
+      let nextUpdatedAt: unknown = serverTimestamp();
+      if (!enabled) {
+        try {
+          const snap = await getDoc(userRef);
+          const created = snap.exists() ? snap.data()?.createdAt : undefined;
+          if (created) nextUpdatedAt = created;
+        } catch {
+          // Keep serverTimestamp fallback if createdAt read fails
+        }
+      }
+      await setDoc(
+        userRef,
+        {
+          showLastActive: enabled,
+          updatedAt: nextUpdatedAt,
+        },
+        { merge: true },
+      );
+    } catch (error) {
+      console.error('Failed to sync showLastActive preference:', error);
     }
   };
 
@@ -1000,6 +1112,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     };
   }, [syncStatus, isOnline, user]);
 
+  const mutateCoatingCategoriesLocal = React.useCallback(
+    (updater: (prev: CoatingCategory[]) => CoatingCategory[]) => {
+      setCoatingCategories((prev) => mergeWithDefaultCoatingCategories(updater(prev)));
+    },
+    [],
+  );
+
+  const mutateCoatingVariationsLocal = React.useCallback(
+    (updater: (prev: CoatingVariation[]) => CoatingVariation[]) => {
+      setCoatingVariations((prev) => sortCoatingVariations(updater(prev)));
+    },
+    [],
+  );
+
   const value: AuthContextValue = {
     user,
     authReady,
@@ -1028,6 +1154,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     refreshData,
     logout,
     updateThemePreference,
+    showLastActive,
+    updateShowLastActive,
+    mutateCoatingCategoriesLocal,
+    mutateCoatingVariationsLocal,
   };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
