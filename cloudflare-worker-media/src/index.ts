@@ -23,6 +23,7 @@ import {
  */
 
 export interface Env extends B2Env {
+  HMAC_SIGNING_SECRET?: string;
   FIREBASE_PROJECT_ID: string;
   FIREBASE_DATABASE_ID: string;
   FIREBASE_SERVICE_ACCOUNT_JSON?: string;
@@ -323,12 +324,14 @@ async function signStreamToken(
   uid: string,
   exp: number,
 ): Promise<string> {
-  const secretSource = env.B2_APPLICATION_KEY?.trim();
-  if (!secretSource) throw new Error('Signing secret unavailable.');
+  const secretSource = env.HMAC_SIGNING_SECRET?.trim();
+  if (!secretSource || secretSource.length < 32) {
+    throw new Error('HMAC_SIGNING_SECRET is not configured.');
+  }
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey(
     'raw',
-    enc.encode(`lenschoose-stream-v1:${secretSource}`),
+    enc.encode(secretSource),
     { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign'],
@@ -382,7 +385,11 @@ export default {
             service: 'lenschoose-media',
             provider: 'backblaze-b2-private',
             configured: Boolean(
-              env.B2_KEY_ID && env.B2_APPLICATION_KEY && env.B2_BUCKET_ID && env.B2_BUCKET_NAME,
+              env.B2_KEY_ID &&
+                env.B2_APPLICATION_KEY &&
+                env.B2_BUCKET_ID &&
+                env.B2_BUCKET_NAME &&
+                env.HMAC_SIGNING_SECRET,
             ),
           },
           200,
