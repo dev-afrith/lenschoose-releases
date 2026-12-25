@@ -569,6 +569,7 @@ export async function uploadBrandMediaBlob(params: {
 
 export interface ResolvedMediaSource {
   url: string;
+  expiresAtMs?: number;
   revoke: () => void;
 }
 
@@ -607,11 +608,15 @@ export async function resolveBrandMediaSource(item: BrandMediaItem): Promise<Res
     if (!res.ok) {
       throw new Error('You are not authorized to access this media or it is unavailable.');
     }
-    const data = (await res.json()) as { url?: string };
+    const data = (await res.json()) as { url?: string; expiresAtMs?: number };
     if (!data.url || !data.url.startsWith('https://')) {
       throw new Error('Invalid media URL returned by server.');
     }
-    return { url: data.url, revoke: () => {} };
+    return {
+      url: data.url,
+      expiresAtMs: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined,
+      revoke: () => {},
+    };
   }
 
   if (item.downloadUrl && item.downloadUrl.startsWith('https://')) {

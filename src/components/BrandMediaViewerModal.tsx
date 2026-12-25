@@ -77,6 +77,12 @@ export function BrandMediaViewerModal({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [videoEnded, setVideoEnded] = useState(false);
+  const renewalCountRef = useRef(0);
+  const renewingRef = useRef(false);
+  const pendingRestoreRef = useRef<{ time: number; shouldPlay: boolean; muted: boolean } | null>(
+    null,
+  );
+  const expiresAtMsRef = useRef<number | null>(null);
 
   const selectedItem = items.find((i) => i.id === selectedId) ?? items[0] ?? null;
   const maxZoom = mode === 'image' ? MAX_IMG_ZOOM : MAX_VIDEO_ZOOM;
@@ -135,6 +141,10 @@ export function BrandMediaViewerModal({
     }
 
     setLoadingSource(true);
+    renewalCountRef.current = 0;
+    renewingRef.current = false;
+    pendingRestoreRef.current = null;
+    expiresAtMsRef.current = null;
     void resolveBrandMediaSource(selectedItem)
       .then((res) => {
         if (cancelled) {
@@ -142,6 +152,7 @@ export function BrandMediaViewerModal({
           return;
         }
         activeSourceRef.current = res;
+        expiresAtMsRef.current = res.expiresAtMs ?? null;
         setResolvedUrl(res.url);
         setLoadingSource(false);
       })
@@ -301,6 +312,63 @@ export function BrandMediaViewerModal({
   const handleMouseUp = () => {
     dragStartRef.current = null;
   };
+
+  const renewVideoUrl = useCallback(
+    async (reason: 'proactive' | 'error'): Promise<boolean> => {
+      if (mode !== 'video' || !selectedItem) return false;
+      if (renewingRef.current) return false;
+      // Cap automatic renewals to prevent infinite retry loops or excessive Firebase reads
+      if (reason === 'error' && renewalCountRef.current >= 2) return false;
+      if (reason === 'proactive' && renewalCountRef.current >= 6) return false;
+
+      renewingRef.current = true;
+      renewalCountRef.current += 1;
+
+      const vid = videoRef.current;
+      const snapshot = {
+        time: vid && Number.isFinite(vid.currentTime) ? vid.currentTime : currentTime,
+        shouldPlay: vid ? !vid.paused && !vid.ended : isPlaying,
+        muted: vid ? vid.muted : isMuted,
+      };
+
+      try {
+        const nextSource = await resolveBrandMediaSource(selectedItem);
+        releaseActiveSource();
+        activeSourceRef.current = nextSource;
+        expiresAtMsRef.current = nextSource.expiresAtMs ?? null;
+        pendingRestoreRef.current = snapshot;
+        setSourceError(null);
+        setResolvedUrl(nextSource.url);
+        return true;
+      } catch (err) {
+        if (reason === 'error') {
+          setSourceError(
+            err instanceof Error
+              ? err.message
+              : 'Access expired or revoked. Please retry or check staff permissions.',
+          );
+        }
+        return false;
+      } finally {
+        renewingRef.current = false;
+      }
+    },
+    [mode, selectedItem, currentTime, isPlaying, isMuted, releaseActiveSource],
+  );
+
+  // Proactively renew signed video URL 30s before expiration when playback is active
+  useEffect(() => {
+    if (mode !== 'video' || !resolvedUrl) return;
+    const checkExpiry = () => {
+      const exp = expiresAtMsRef.current;
+      if (!exp || renewingRef.current) return;
+      if (Date.now() >= exp - 30_000) {
+        void renewVideoUrl('proactive');
+      }
+    };
+    const timer = window.setInterval(checkExpiry, 15_000);
+    return () => window.clearInterval(timer);
+  }, [mode, resolvedUrl, renewVideoUrl]);
 
   const togglePlay = async () => {
     const vid = videoRef.current;
@@ -528,6 +596,20 @@ export function BrandMediaViewerModal({
                 const el = e.currentTarget;
                 setDuration(Number.isFinite(el.duration) ? el.duration : 0);
                 setIsBuffering(false);
+                if (pendingRestoreRef.current) {
+                  const snap = pendingRestoreRef.current;
+                  pendingRestoreRef.current = null;
+                  el.muted = snap.muted;
+                  if (snap.time > 0 && Number.isFinite(el.duration)) {
+                    el.currentTime = Math.min(snap.time, el.duration);
+                  }
+                  if (snap.shouldPlay) {
+                    void el.play().then(
+                      () => setIsPlaying(true),
+                      () => setIsPlaying(false),
+                    );
+                  }
+                }
               }}
               onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
               onEnded={() => {
@@ -536,6 +618,12 @@ export function BrandMediaViewerModal({
               }}
               onError={() => {
                 setIsBuffering(false);
+                const exp = expiresAtMsRef.current;
+                const nearOrPastExpiry = Boolean(exp && Date.now() >= exp - 15_000);
+                if (nearOrPastExpiry && renewalCountRef.current < 2) {
+                  void renewVideoUrl('error');
+                  return;
+                }
                 setIsPlaying(false);
                 setSourceError('Playback error. Ensure video uses MP4 (H.264 / AAC-LC) format.');
               }}
