@@ -1,0 +1,1420 @@
+import { KRISHNA_LOGO_BASE64 } from './logoData';
+import {
+  recoverStaffRegistration,
+  type AuthRegistrationCandidate,
+} from './registration-recovery';
+
+const KRISHNA_LOGO_URL = 'https://lenschoose-notifications.afrith15.workers.dev/krishna-logo.png';
+
+/**
+ * Free-Tier Cloudflare Worker for LensChoose FCM HTTP v1 Push Notifications.
+ *
+ * Security guarantees:
+ * 1. Verifies caller's Firebase Auth ID Token (RS256 signature, issuer, audience, expiry, email_verified)
+ *    against Google's public JWKs via Web Crypto API.
+ * 2. Authorizes caller server-side against Firestore (bootstrapped admin email or /admins/{uid}).
+ * 3. Validates /notifications/{notificationId} exists and was created by callerUid.
+ * 4. Validates each recipientUid is currently approved in /users/{uid} (or /admins/{uid}).
+ * 5. Enforces per-notification deduplication and per-admin rate limiting (10 sends / minute) via Cache API.
+ * 6. Uses Service Account secrets stored strictly in Cloudflare Worker Secrets to mint OAuth2 tokens
+ *    and send FCM HTTP v1 messages with Android tap-navigation payload (`data.notificationId`).
+ */
+
+export interface Env {
+  FIREBASE_PROJECT_ID: string;
+  FIREBASE_DATABASE_ID: string;
+  FIREBASE_SERVICE_ACCOUNT_JSON?: string;
+  FIREBASE_CLIENT_EMAIL?: string;
+  FIREBASE_PRIVATE_KEY?: string;
+  RELEASE_TRIGGER_SECRET?: string;
+  RELEASE_NOTIFY_ALLOWED_UIDS?: string;
+  RELEASE_NOTIFY_ALLOWED_TOKEN_IDS?: string;
+  REGISTRATION_RECOVERY_START_AT?: string;
+}
+
+interface ExecutionContextLike {
+  waitUntil(promise: Promise<unknown>): void;
+}
+
+interface ScheduledControllerLike {
+  scheduledTime: number;
+  cron: string;
+}
+
+interface JwkKey {
+  kid: string;
+  kty: string;
+  alg?: string;
+  n: string;
+  e: string;
+}
+
+interface VerifiedFirebaseToken {
+  uid: string;
+  email: string;
+  email_verified: boolean;
+}
+
+interface SendRequestBody {
+  notificationId: string;
+  title: string;
+  message: string;
+  recipientUids: string[];
+  type?: string;
+  feedbackId?: string;
+}
+
+interface FeedbackNotifyBody {
+  feedbackId: string;
+  notificationId?: string;
+}
+
+interface ReleaseNotifyBody {
+  versionName: string;
+  versionCode: number;
+  releaseUrl?: string;
+  sha256?: string;
+}
+
+const GOOGLE_JWK_URL =
+  'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const MAX_RECIPIENTS = 500;
+const RATE_LIMIT_PER_MIN = 10;
+const RECOVERY_MAX_CANDIDATES_PER_RUN = 2;
+const RECOVERY_STATE_PATH = 'registrationRecoveryState/scheduler';
+
+let cachedJwks: { keys: JwkKey[]; expiresAt: number } | null = null;
+let cachedOAuth: { token: string; expiresAt: number } | null = null;
+
+async function fetchWithTransientRetry(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const response = await fetch(input, init);
+      if (![408, 429, 500, 502, 503, 504].includes(response.status) || attempt === 3) {
+        return response;
+      }
+      const retryAfter = Number(response.headers.get('Retry-After'));
+      const delay = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 8000)
+        : 250 * 2 ** attempt;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    } catch (error) {
+      lastError = error;
+      if (attempt === 3) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Transient request retries exhausted');
+}
+
+function corsHeaders() {
+  return {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  };
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json',
+      ...corsHeaders(),
+    },
+  });
+}
+
+function base64UrlToUint8Array(b64url: string): Uint8Array<ArrayBuffer> {
+  const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(b64url.length / 4) * 4, '=');
+  const raw = atob(b64);
+  const buf = new ArrayBuffer(raw.length);
+  const arr = new Uint8Array(buf);
+  for (let i = 0; i < raw.length; i++) {
+    arr[i] = raw.charCodeAt(i);
+  }
+  return arr;
+}
+
+function uint8ArrayToBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function getGoogleJwks(): Promise<JwkKey[]> {
+  const now = Date.now();
+  if (cachedJwks && cachedJwks.expiresAt > now) {
+    return cachedJwks.keys;
+  }
+  const res = await fetch(GOOGLE_JWK_URL);
+  if (!res.ok) {
+    throw new Error('Failed to fetch Google public JWKs');
+  }
+  const data = (await res.json()) as { keys?: JwkKey[] };
+  const keys = data.keys ?? [];
+  cachedJwks = { keys, expiresAt: now + 3600_000 };
+  return keys;
+}
+
+async function verifyFirebaseIdToken(
+  idToken: string,
+  projectId: string,
+): Promise<VerifiedFirebaseToken> {
+  const parts = idToken.split('.');
+  if (parts.length !== 3) {
+    throw new Error('Malformed JWT');
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(headerB64))) as {
+    alg?: string;
+    kid?: string;
+  };
+  if (header.alg !== 'RS256' || !header.kid) {
+    throw new Error('Unsupported JWT algorithm or missing kid');
+  }
+
+  const keys = await getGoogleJwks();
+  const jwk = keys.find((k) => k.kid === header.kid);
+  if (!jwk) {
+    throw new Error('Matching JWK not found');
+  }
+
+  const cryptoKey = await crypto.subtle.importKey(
+    'jwk',
+    { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['verify'],
+  );
+
+  const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+  const signature = base64UrlToUint8Array(sigB64);
+  const valid = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, signature, signingInput);
+  if (!valid) {
+    throw new Error('Invalid JWT signature');
+  }
+
+  const payload = JSON.parse(new TextDecoder().decode(base64UrlToUint8Array(payloadB64))) as {
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    email?: string;
+    email_verified?: boolean;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== projectId) {
+    throw new Error('Token audience mismatch');
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error('Token issuer mismatch');
+  }
+  if (!payload.sub || typeof payload.exp !== 'number' || payload.exp <= nowSec) {
+    throw new Error('Token expired or missing subject');
+  }
+  if (!payload.email_verified) {
+    throw new Error('Email is not verified');
+  }
+
+  return {
+    uid: payload.sub,
+    email: payload.email || '',
+    email_verified: true,
+  };
+}
+
+function pemToArrayBuffer(pem: string): ArrayBuffer {
+  const normalized = pem.replace(/\\n/g, '\n');
+  const b64 = normalized
+    .replace(/-----BEGIN PRIVATE KEY-----/g, '')
+    .replace(/-----END PRIVATE KEY-----/g, '')
+    .replace(/\s+/g, '');
+  const bytes = base64UrlToUint8Array(b64.replace(/\+/g, '-').replace(/\//g, '_'));
+  return new Uint8Array(bytes).buffer;
+}
+
+function resolveServiceAccount(env: Env): { clientEmail: string; privateKey: string } {
+  if (env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+    try {
+      const parsed = JSON.parse(env.FIREBASE_SERVICE_ACCOUNT_JSON) as {
+        client_email?: string;
+        private_key?: string;
+        project_id?: string;
+      };
+      if (parsed.project_id && env.FIREBASE_PROJECT_ID && parsed.project_id !== env.FIREBASE_PROJECT_ID) {
+        throw new Error('Service account project_id mismatch');
+      }
+      if (parsed.client_email && parsed.private_key) {
+        return { clientEmail: parsed.client_email, privateKey: parsed.private_key };
+      }
+    } catch (err) {
+      throw new Error(
+        err instanceof Error && err.message.includes('mismatch')
+          ? err.message
+          : 'Invalid FIREBASE_SERVICE_ACCOUNT_JSON secret',
+      );
+    }
+  }
+  if (env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY) {
+    return { clientEmail: env.FIREBASE_CLIENT_EMAIL, privateKey: env.FIREBASE_PRIVATE_KEY };
+  }
+  throw new Error('Worker service account secret is not configured');
+}
+
+async function getGoogleAccessToken(env: Env): Promise<string> {
+  const now = Date.now();
+  if (cachedOAuth && cachedOAuth.expiresAt > now + 60_000) {
+    return cachedOAuth.token;
+  }
+  const { clientEmail, privateKey: pemKey } = resolveServiceAccount(env);
+
+  const nowSec = Math.floor(now / 1000);
+  const header = uint8ArrayToBase64Url(
+    new TextEncoder().encode(JSON.stringify({ alg: 'RS256', typ: 'JWT' })),
+  );
+  const claim = uint8ArrayToBase64Url(
+    new TextEncoder().encode(
+      JSON.stringify({
+        iss: clientEmail,
+        scope:
+          'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging https://www.googleapis.com/auth/cloud-platform',
+        aud: 'https://oauth2.googleapis.com/token',
+        iat: nowSec,
+        exp: nowSec + 3600,
+      }),
+    ),
+  );
+
+  const keyData = pemToArrayBuffer(pemKey);
+  const privateKey = await crypto.subtle.importKey(
+    'pkcs8',
+    keyData,
+    { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+
+  const unsigned = `${header}.${claim}`;
+  const sigBuf = await crypto.subtle.sign(
+    'RSASSA-PKCS1-v1_5',
+    privateKey,
+    new TextEncoder().encode(unsigned),
+  );
+  const jwt = `${unsigned}.${uint8ArrayToBase64Url(new Uint8Array(sigBuf))}`;
+
+  const tokenRes = await fetchWithTransientRetry('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion: jwt,
+    }),
+  });
+
+  if (!tokenRes.ok) {
+    throw new Error(`OAuth2 token exchange failed (${tokenRes.status})`);
+  }
+  const tokenJson = (await tokenRes.json()) as { access_token: string; expires_in: number };
+  cachedOAuth = {
+    token: tokenJson.access_token,
+    expiresAt: now + (tokenJson.expires_in || 3600) * 1000,
+  };
+  return tokenJson.access_token;
+}
+
+interface FirestoreValue {
+  stringValue?: string;
+  integerValue?: string;
+  timestampValue?: string;
+  arrayValue?: { values?: FirestoreValue[] };
+}
+
+async function firestoreGetDoc(
+  env: Env,
+  accessToken: string,
+  docPath: string,
+): Promise<{ exists: boolean; fields?: Record<string, FirestoreValue> }> {
+  const dbId = env.FIREBASE_DATABASE_ID || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(dbId)}/documents/${docPath}`;
+  const res = await fetchWithTransientRetry(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (res.status === 404) {
+    return { exists: false };
+  }
+  if (!res.ok) {
+    throw new Error(`Firestore read failed (${res.status}) for ${docPath}`);
+  }
+  const json = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+  return { exists: true, fields: json.fields };
+}
+
+function firestoreDocumentName(env: Env, docPath: string): string {
+  const dbId = env.FIREBASE_DATABASE_ID || '(default)';
+  return `projects/${env.FIREBASE_PROJECT_ID}/databases/${dbId}/documents/${docPath}`;
+}
+
+async function firestoreCommit(env: Env, accessToken: string, writes: unknown[]): Promise<void> {
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(env.FIREBASE_DATABASE_ID || '(default)')}/documents:commit`;
+  const res = await fetchWithTransientRetry(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ writes }),
+  });
+  if (!res.ok) {
+    if (res.status === 400 || res.status === 409) {
+      throw new Error('conditional write conflict');
+    }
+    const errText = await res.text().catch(() => '');
+    const names = (writes as { update?: { name?: string } }[]).map((w) => w?.update?.name || '?').join(', ');
+    throw new Error(`Firestore commit failed (${res.status}) for [${names}]: ${errText}`);
+  }
+}
+
+interface FirebaseAuthAccount {
+  localId?: string;
+  email?: string;
+  emailVerified?: boolean;
+  displayName?: string;
+  photoUrl?: string;
+  createdAt?: string;
+  disabled?: boolean;
+  providerUserInfo?: { providerId?: string }[];
+}
+
+interface FirebaseAuthPage {
+  users?: FirebaseAuthAccount[];
+  nextPageToken?: string;
+}
+
+async function listFirebaseAuthAccounts(
+  env: Env,
+  accessToken: string,
+  pageToken?: string,
+): Promise<FirebaseAuthPage> {
+  const url = new URL(`https://identitytoolkit.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/accounts:batchGet`);
+  url.searchParams.set('maxResults', '500');
+  if (pageToken) url.searchParams.set('nextPageToken', pageToken);
+  const res = await fetchWithTransientRetry(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) {
+    const errBody = await res.text().catch(() => '');
+    console.error(`Firebase Auth account listing failed (${res.status}): ${errBody}`);
+    throw new Error(`Firebase Auth account listing failed (${res.status}): ${errBody}`);
+  }
+  return (await res.json()) as FirebaseAuthPage;
+}
+
+function accountCreatedAtMs(value: string | undefined): number {
+  if (!value) return Number.NaN;
+  const numeric = Number(value);
+  return Number.isFinite(numeric) ? numeric : Date.parse(value);
+}
+
+async function runRegistrationRecovery(env: Env, scheduledTime: number): Promise<void> {
+  const rolloutStartedAtMs = Date.parse(env.REGISTRATION_RECOVERY_START_AT || '');
+  if (!Number.isFinite(rolloutStartedAtMs)) {
+    console.warn('Registration recovery skipped: REGISTRATION_RECOVERY_START_AT is not configured.');
+    return;
+  }
+
+  const accessToken = await getGoogleAccessToken(env);
+  const state = await firestoreGetDoc(env, accessToken, RECOVERY_STATE_PATH);
+  const stateFields = state.fields ?? {};
+  const pageToken = stateFields.nextPageToken?.stringValue || undefined;
+  const startIndex = Number(stateFields.accountOffset?.integerValue || '0');
+  const page = await listFirebaseAuthAccounts(env, accessToken, pageToken);
+  const accounts = page.users ?? [];
+  let offset = Math.max(0, Math.min(startIndex, accounts.length));
+  let handledCandidates = 0;
+
+  const profileStatusByUid = new Map<string, string>();
+  const ledgerApprovalNotified = new Map<string, boolean>();
+  let cachedAdminUids: string[] | null = null;
+  const getAdminUids = async (): Promise<string[]> => {
+    if (cachedAdminUids) return cachedAdminUids;
+    const docs = await firestoreListCollectionIds(env, accessToken, 'admins');
+    cachedAdminUids = docs.map((d) => d.id).filter(Boolean);
+    return cachedAdminUids;
+  };
+
+  const store = {
+    hasProfile: async (uid: string) => {
+      const snap = await firestoreGetDoc(env, accessToken, `users/${encodeURIComponent(uid)}`);
+      if (snap.exists) {
+        profileStatusByUid.set(uid, snap.fields?.approvalStatus?.stringValue || 'approved');
+      }
+      return snap.exists;
+    },
+    hasTombstone: async (uid: string) => (await firestoreGetDoc(env, accessToken, `staffRegistrationTombstones/${encodeURIComponent(uid)}`)).exists,
+    hasLedger: async (uid: string) => {
+      const snap = await firestoreGetDoc(env, accessToken, `registrationRecoveryLedger/${encodeURIComponent(uid)}`);
+      if (snap.exists) {
+        ledgerApprovalNotified.set(uid, Boolean(snap.fields?.approvalNotifiedAt?.timestampValue));
+      }
+      return snap.exists;
+    },
+    rememberExistingProfile: async (uid: string, nowMs: number) => {
+      await firestoreCommit(env, accessToken, [{
+        update: {
+          name: firestoreDocumentName(env, `registrationRecoveryLedger/${encodeURIComponent(uid)}`),
+          fields: {
+            uid: { stringValue: uid },
+            disposition: { stringValue: 'profile-existed' },
+            recordedAt: { timestampValue: new Date(nowMs).toISOString() },
+          },
+        },
+        currentDocument: { exists: false },
+      }]);
+    },
+    createPendingProfileIfAbsent: async (candidate: AuthRegistrationCandidate, nowMs: number) => {
+      const createdAt = new Date(nowMs).toISOString();
+      const safeName = (candidate.displayName || candidate.email.split('@')[0] || 'Optician').slice(0, 120);
+      await firestoreCommit(env, accessToken, [
+        {
+          update: {
+            name: firestoreDocumentName(env, `users/${encodeURIComponent(candidate.uid)}`),
+            fields: {
+              uid: { stringValue: candidate.uid },
+              email: { stringValue: candidate.email.slice(0, 200) },
+              displayName: { stringValue: safeName },
+              photoURL: { stringValue: (candidate.photoURL || '').slice(0, 2000) },
+              role: { stringValue: 'user' },
+              approvalStatus: { stringValue: 'pending' },
+              createdAt: { timestampValue: createdAt },
+              updatedAt: { timestampValue: createdAt },
+            },
+          },
+          currentDocument: { exists: false },
+        },
+        {
+          update: {
+            name: firestoreDocumentName(env, `registrationRecoveryLedger/${encodeURIComponent(candidate.uid)}`),
+            fields: {
+              uid: { stringValue: candidate.uid },
+              disposition: { stringValue: 'recovered-pending' },
+              recordedAt: { timestampValue: createdAt },
+            },
+          },
+          currentDocument: { exists: false },
+        },
+      ]);
+    },
+  };
+
+  for (; offset < accounts.length; offset++) {
+    const account = accounts[offset];
+    const uid = account.localId || '';
+    const createdAtMs = accountCreatedAtMs(account.createdAt);
+    const providerIds = (account.providerUserInfo ?? []).map((provider) => provider.providerId || '');
+    const candidate: AuthRegistrationCandidate = {
+      uid,
+      email: account.email || '',
+      emailVerified: account.emailVerified === true,
+      displayName: account.displayName,
+      photoURL: account.photoUrl,
+      createdAtMs,
+      providerIds,
+    };
+    const looksEligible = Boolean(uid) && account.disabled !== true && account.emailVerified === true && providerIds.includes('google.com')
+      && Number.isFinite(createdAtMs) && createdAtMs >= rolloutStartedAtMs;
+    if (!looksEligible) continue;
+    if ((await firestoreGetDoc(env, accessToken, `admins/${encodeURIComponent(uid)}`)).exists) continue;
+
+    try {
+      const result = await recoverStaffRegistration(candidate, rolloutStartedAtMs, scheduledTime, store);
+      const isNewPending =
+        result === 'recovered' ||
+        (result === 'profile-existed' && profileStatusByUid.get(candidate.uid) === 'pending');
+      if (isNewPending) {
+        const adminUids = await getAdminUids();
+        await notifyAdminsOfNewPendingStaff(env, accessToken, candidate, adminUids, scheduledTime);
+      } else if (!ledgerApprovalNotified.get(candidate.uid)) {
+        let status = profileStatusByUid.get(candidate.uid);
+        if (!status) {
+          const userSnap = await firestoreGetDoc(env, accessToken, `users/${encodeURIComponent(candidate.uid)}`);
+          if (userSnap.exists) {
+            status = userSnap.fields?.approvalStatus?.stringValue || 'approved';
+          }
+        }
+        if (status === 'approved') {
+          await notifyStaffOfApproval(env, accessToken, candidate, scheduledTime);
+        }
+      }
+    } catch (error) {
+      // Leave the cursor at this account: the next scheduled run retries it.
+      try {
+        await saveRecoveryCursor(env, accessToken, pageToken, offset, scheduledTime);
+      } catch {
+        // Do not mask the primary recovery error if cursor persistence also fails.
+      }
+      throw error;
+    }
+    handledCandidates++;
+    if (handledCandidates >= RECOVERY_MAX_CANDIDATES_PER_RUN) {
+      const nextToken = offset + 1 < accounts.length ? pageToken : page.nextPageToken;
+      const nextOffset = offset + 1 < accounts.length ? offset + 1 : 0;
+      await saveRecoveryCursor(env, accessToken, nextToken, nextOffset, scheduledTime);
+      return;
+    }
+  }
+
+  // A full pass starts again at page one next hour; accounts created during a
+  // pass are therefore picked up on the next pass if their page already passed.
+  await saveRecoveryCursor(env, accessToken, page.nextPageToken, 0, scheduledTime);
+}
+
+async function notifyAdminsOfNewPendingStaff(
+  env: Env,
+  accessToken: string,
+  candidate: AuthRegistrationCandidate,
+  adminUids: string[],
+  nowMs: number,
+): Promise<void> {
+  if (adminUids.length === 0) return;
+
+  const notifId = `staff_req_${candidate.uid}`;
+  const title = 'New Staff Access Request';
+  const bodyText = 'A new staff member is waiting for your approval. Open LensChoose to grant access.';
+  const safeName = (candidate.displayName || candidate.email.split('@')[0] || 'Optician').slice(0, 120);
+  const safeEmail = candidate.email.slice(0, 200);
+  const inAppMessage = [
+    bodyText,
+    '',
+    `Name: ${safeName}`,
+    `Email: ${safeEmail}`,
+    '',
+    'Open Settings → Administration → Staff Management to review and approve.',
+  ].join('\n');
+  const nowIso = new Date(nowMs).toISOString();
+
+  const writes: Record<string, unknown>[] = [
+    {
+      currentDocument: { exists: false },
+      update: {
+        name: firestoreDocumentName(env, `notifications/${encodeURIComponent(notifId)}`),
+        fields: {
+          title: { stringValue: title },
+          message: { stringValue: inAppMessage },
+          senderUid: { stringValue: 'system' },
+          senderName: { stringValue: 'Krishna Eye Care · LensChoose' },
+          senderEmail: { stringValue: 'system@lenschoose.app' },
+          targetType: { stringValue: 'selected' },
+          recipientUids: {
+            arrayValue: {
+              values: adminUids.map((uid) => ({ stringValue: uid })),
+            },
+          },
+          recipientCount: { integerValue: String(adminUids.length) },
+          type: { stringValue: 'announcement' },
+          createdAt: { timestampValue: nowIso },
+        },
+      },
+    },
+    ...adminUids.map((adminUid) => ({
+      currentDocument: { exists: false },
+      update: {
+        name: firestoreDocumentName(
+          env,
+          `notifications/${encodeURIComponent(notifId)}/recipients/${encodeURIComponent(adminUid)}`,
+        ),
+        fields: {
+          uid: { stringValue: adminUid },
+          displayName: { stringValue: 'Admin' },
+          email: { stringValue: '' },
+          photoURL: { stringValue: '' },
+          read: { booleanValue: false },
+          readAt: { nullValue: null },
+          createdAt: { timestampValue: nowIso },
+        },
+      },
+    })),
+  ];
+
+  try {
+    await firestoreCommit(env, accessToken, writes);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      msg.includes('conditional write conflict') ||
+      msg.includes('ALREADY_EXISTS') ||
+      msg.includes('(400)') ||
+      msg.includes('(409)')
+    ) {
+      // Duplicate protection: notification already created for this registration
+      return;
+    }
+    throw err;
+  }
+
+  for (const adminUid of adminUids) {
+    const tokens = await firestoreListFcmTokens(env, accessToken, adminUid);
+    for (const t of tokens) {
+      if (!t.token) continue;
+      await sendFcmMessage(env, accessToken, t.token, title, bodyText, {
+        notificationId: notifId,
+        type: 'notification',
+      }, t.appVersionCode);
+    }
+  }
+}
+
+async function notifyStaffOfApproval(
+  env: Env,
+  accessToken: string,
+  candidate: AuthRegistrationCandidate,
+  nowMs: number,
+): Promise<void> {
+  const notifId = `staff_approved_${candidate.uid}`;
+  const title = 'Access Approved';
+  const bodyText = 'Your LensChoose access has been approved. Open the app to get started!';
+  const safeName = (candidate.displayName || candidate.email.split('@')[0] || 'Optician').slice(0, 120);
+  const safeEmail = candidate.email.slice(0, 200);
+  const nowIso = new Date(nowMs).toISOString();
+
+  const writes: Record<string, unknown>[] = [
+    {
+      currentDocument: { exists: false },
+      update: {
+        name: firestoreDocumentName(env, `notifications/${encodeURIComponent(notifId)}`),
+        fields: {
+          title: { stringValue: title },
+          message: { stringValue: bodyText },
+          senderUid: { stringValue: 'system' },
+          senderName: { stringValue: 'Krishna Eye Care · LensChoose' },
+          senderEmail: { stringValue: 'system@lenschoose.app' },
+          targetType: { stringValue: 'selected' },
+          recipientUids: {
+            arrayValue: {
+              values: [{ stringValue: candidate.uid }],
+            },
+          },
+          recipientCount: { integerValue: '1' },
+          type: { stringValue: 'announcement' },
+          createdAt: { timestampValue: nowIso },
+        },
+      },
+    },
+    {
+      currentDocument: { exists: false },
+      update: {
+        name: firestoreDocumentName(
+          env,
+          `notifications/${encodeURIComponent(notifId)}/recipients/${encodeURIComponent(candidate.uid)}`,
+        ),
+        fields: {
+          uid: { stringValue: candidate.uid },
+          displayName: { stringValue: safeName },
+          email: { stringValue: safeEmail },
+          photoURL: { stringValue: (candidate.photoURL || '').slice(0, 2000) },
+          read: { booleanValue: false },
+          readAt: { nullValue: null },
+          createdAt: { timestampValue: nowIso },
+        },
+      },
+    },
+  ];
+
+  let created = false;
+  try {
+    await firestoreCommit(env, accessToken, writes);
+    created = true;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (
+      !msg.includes('conditional write conflict') &&
+      !msg.includes('ALREADY_EXISTS') &&
+      !msg.includes('(400)') &&
+      !msg.includes('(409)')
+    ) {
+      throw err;
+    }
+  }
+
+  // Record approvalNotifiedAt on the ledger so future hourly runs skip users/{uid} reads.
+  await firestoreCommit(env, accessToken, [
+    {
+      updateMask: { fieldPaths: ['approvalNotifiedAt'] },
+      update: {
+        name: firestoreDocumentName(env, `registrationRecoveryLedger/${encodeURIComponent(candidate.uid)}`),
+        fields: {
+          approvalNotifiedAt: { timestampValue: nowIso },
+        },
+      },
+    },
+  ]);
+
+  if (!created) return;
+
+  const tokens = await firestoreListFcmTokens(env, accessToken, candidate.uid);
+  for (const t of tokens) {
+    if (!t.token) continue;
+    await sendFcmMessage(env, accessToken, t.token, title, bodyText, {
+      notificationId: notifId,
+      type: 'notification',
+    }, t.appVersionCode);
+  }
+}
+
+async function saveRecoveryCursor(
+  env: Env,
+  accessToken: string,
+  pageToken: string | undefined,
+  offset: number,
+  nowMs: number,
+): Promise<void> {
+  const fields: Record<string, unknown> = {
+    accountOffset: { integerValue: String(offset) },
+    updatedAt: { timestampValue: new Date(nowMs).toISOString() },
+  };
+  fields.nextPageToken = pageToken ? { stringValue: pageToken } : { nullValue: 'NULL_VALUE' };
+  await firestoreCommit(env, accessToken, [{
+    update: {
+      name: firestoreDocumentName(env, RECOVERY_STATE_PATH),
+      fields,
+    },
+  }]);
+}
+
+async function firestoreListFcmTokens(
+  env: Env,
+  accessToken: string,
+  uid: string,
+): Promise<{ name: string; token: string; appVersionCode?: number }[]> {
+  const dbId = env.FIREBASE_DATABASE_ID || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(dbId)}/documents/users/${uid}/fcmTokens?pageSize=20`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) return [];
+  const json = (await res.json()) as {
+    documents?: {
+      name: string;
+      fields?: {
+        token?: { stringValue?: string };
+        uid?: { stringValue?: string };
+        appVersionCode?: { integerValue?: string };
+      };
+    }[];
+  };
+  return (json.documents ?? [])
+    .filter((d) => !d.fields?.uid?.stringValue || d.fields.uid.stringValue === uid)
+    .map((d) => ({
+      name: d.name,
+      token: d.fields?.token?.stringValue || '',
+      appVersionCode: d.fields?.appVersionCode?.integerValue
+        ? Number(d.fields.appVersionCode.integerValue)
+        : undefined,
+    }))
+    .filter((t) => Boolean(t.token));
+}
+
+async function firestoreListCollectionIds(
+  env: Env,
+  accessToken: string,
+  collectionName: string,
+): Promise<{ id: string; fields?: Record<string, { stringValue?: string }> }[]> {
+  const dbId = env.FIREBASE_DATABASE_ID || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(dbId)}/documents/${encodeURIComponent(collectionName)}?pageSize=300`;
+  const res = await fetch(url, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!res.ok) return [];
+  const json = (await res.json()) as {
+    documents?: { name: string; fields?: Record<string, { stringValue?: string }> }[];
+  };
+  return (json.documents ?? []).map((d) => ({
+    id: d.name.split('/').pop() || '',
+    fields: d.fields,
+  }));
+}
+
+function timingSafeEqualStr(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function sendFcmMessage(
+  env: Env,
+  accessToken: string,
+  token: string,
+  title: string,
+  bodyText: string,
+  dataPayload: Record<string, string>,
+  appVersionCode?: number,
+): Promise<'sent' | 'invalid' | 'error'> {
+  const dedupTag = dataPayload.notificationId || dataPayload.feedbackId || '';
+  const useDataOnlyNative = typeof appVersionCode === 'number' && appVersionCode >= 13;
+  const message = useDataOnlyNative
+    ? {
+        token,
+        data: {
+          ...dataPayload,
+          title: title.slice(0, 120),
+          body: bodyText.slice(0, 1000),
+        },
+        android: {
+          priority: 'high',
+        },
+      }
+    : {
+        token,
+        notification: {
+          title: title.slice(0, 120),
+          body: bodyText.slice(0, 1000),
+        },
+        data: dataPayload,
+        android: {
+          priority: 'high',
+          notification: {
+            channel_id: 'lenschoose_alerts',
+            icon: 'ic_stat_lenschoose',
+            color: '#2563EB',
+            event_time: new Date().toISOString(),
+            notification_priority: 'PRIORITY_HIGH',
+            default_sound: true,
+            default_vibrate_timings: true,
+            visibility: 'PRIVATE',
+            ...(dedupTag ? { tag: dedupTag } : {}),
+          },
+        },
+      };
+
+  const fcmRes = await fetch(
+    `https://fcm.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/messages:send`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ message }),
+    },
+  );
+  if (fcmRes.ok) return 'sent';
+  if (fcmRes.status === 404 || fcmRes.status === 400) return 'invalid';
+  return 'error';
+}
+
+async function checkRateLimitAndDedup(callerUid: string, notificationId: string): Promise<string | null> {
+  const cache = (caches as unknown as { default?: Cache }).default;
+  if (!cache) return null;
+
+  // 1. Duplicate-send protection per notificationId (5 min window)
+  const dedupKey = new Request(`https://lenschoose.internal/dedup/${encodeURIComponent(notificationId)}`);
+  const alreadySent = await cache.match(dedupKey);
+  if (alreadySent) {
+    return 'Duplicate notification send blocked.';
+  }
+  await cache.put(
+    dedupKey,
+    new Response('1', { headers: { 'Cache-Control': 'max-age=300' } }),
+  );
+
+  // 2. Per-admin rate limit (max 10 requests per minute)
+  const bucket = Math.floor(Date.now() / 60000);
+  const rateKey = new Request(`https://lenschoose.internal/rate/${encodeURIComponent(callerUid)}/${bucket}`);
+  const existingRate = await cache.match(rateKey);
+  const currentCount = existingRate ? Number(await existingRate.text()) : 0;
+  if (currentCount >= RATE_LIMIT_PER_MIN) {
+    return 'Rate limit exceeded. Please wait a minute before sending more notifications.';
+  }
+  await cache.put(
+    rateKey,
+    new Response(String(currentCount + 1), { headers: { 'Cache-Control': 'max-age=60' } }),
+  );
+
+  return null;
+}
+
+export default {
+  async scheduled(
+    controller: ScheduledControllerLike,
+    env: Env,
+    context: ExecutionContextLike,
+  ): Promise<void> {
+    context.waitUntil(
+      runRegistrationRecovery(env, controller.scheduledTime).catch((error) => {
+        console.error('Scheduled staff registration recovery failed; next cron run will retry.', error);
+        throw error;
+      }),
+    );
+  },
+
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const pathname = new URL(request.url).pathname;
+
+    if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/krishna-logo.png') {
+      const binStr = atob(KRISHNA_LOGO_BASE64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let i = 0; i < binStr.length; i++) {
+        bytes[i] = binStr.charCodeAt(i);
+      }
+      return new Response(request.method === 'HEAD' ? null : bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/png',
+          'Cache-Control': 'public, max-age=86400',
+          'Access-Control-Allow-Origin': '*',
+        },
+      });
+    }
+
+    if ((request.method === 'GET' || request.method === 'HEAD') && pathname.startsWith('/releases/latest/download/')) {
+      const asset = pathname.slice('/releases/latest/download/'.length);
+      if (asset !== 'version.json' && !/^LensChoose-v[0-9.]+\.apk$/.test(asset)) {
+        return jsonResponse({ error: 'Not Found' }, 404);
+      }
+      const upstream = await fetchWithTransientRetry(
+        `https://github.com/dev-afrith/lenschoose-releases/releases/latest/download/${asset}`,
+        { method: request.method },
+      );
+      if (!upstream.ok) {
+        return jsonResponse({ error: `Upstream release fetch failed (${upstream.status})` }, upstream.status);
+      }
+      const headers = new Headers(upstream.headers);
+      headers.set('Access-Control-Allow-Origin', '*');
+      return new Response(request.method === 'HEAD' ? null : upstream.body, {
+        status: upstream.status,
+        headers,
+      });
+    }
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: corsHeaders() });
+    }
+    if (request.method !== 'POST') {
+      return jsonResponse({ error: 'Method Not Allowed' }, 405);
+    }
+
+    // --- Route: /admin-announce (Secret-authenticated admin-only announcement) ---
+    if (pathname === '/admin-announce') {
+      if (!env.RELEASE_TRIGGER_SECRET) {
+        return jsonResponse({ error: 'Release trigger secret not configured' }, 503);
+      }
+      const authHeader = request.headers.get('Authorization') || '';
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!provided || !timingSafeEqualStr(provided, env.RELEASE_TRIGGER_SECRET)) {
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+      let body: { notificationId?: string; title?: string; message?: string };
+      try {
+        body = (await request.json()) as { notificationId?: string; title?: string; message?: string };
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      const notificationId = (body.notificationId || '').trim();
+      const title = (body.title || '').trim();
+      const message = (body.message || '').trim();
+      if (!notificationId || !title || !message) {
+        return jsonResponse({ error: 'Missing notificationId, title, or message' }, 400);
+      }
+      const limitErr = await checkRateLimitAndDedup('admin_announce', `announce_${notificationId}`);
+      if (limitErr) {
+        return jsonResponse({ error: limitErr }, 429);
+      }
+      const accessToken = await getGoogleAccessToken(env);
+      const adminDocs = await firestoreListCollectionIds(env, accessToken, 'admins');
+      const adminUids = adminDocs.map((d) => d.id).filter(Boolean);
+      let tokenCount = 0;
+      let sentCount = 0;
+      let invalidCount = 0;
+      let errorCount = 0;
+
+      for (const adminUid of adminUids) {
+        const tokens = await firestoreListFcmTokens(env, accessToken, adminUid);
+        for (const t of tokens) {
+          tokenCount++;
+          const outcome = await sendFcmMessage(env, accessToken, t.token, title, message, {
+            notificationId,
+            type: 'notification',
+          }, t.appVersionCode);
+          if (outcome === 'sent') sentCount++;
+          else if (outcome === 'invalid') invalidCount++;
+          else errorCount++;
+        }
+      }
+
+      return jsonResponse({
+        ok: true,
+        notificationId,
+        adminCount: adminUids.length,
+        tokenCount,
+        sentCount,
+        invalidCount,
+        errorCount,
+      });
+    }
+
+    // --- Route: /release-notify (GitHub Actions release-published trigger) ---
+    // --- Route: /notify-staff-approval (Admin-authenticated immediate approval notification) ---
+    if (pathname === '/notify-staff-approval') {
+      const authHeader = request.headers.get('Authorization') || '';
+      const idToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!idToken) {
+        return jsonResponse({ error: 'Unauthorized' }, 401);
+      }
+      let caller: VerifiedFirebaseToken;
+      try {
+        caller = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID);
+      } catch (err) {
+        return jsonResponse({ error: err instanceof Error ? err.message : 'Invalid token' }, 401);
+      }
+
+      let body: { staffUid?: string };
+      try {
+        body = (await request.json()) as { staffUid?: string };
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      const staffUid = (body.staffUid || '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(staffUid)) {
+        return jsonResponse({ error: 'Invalid staffUid' }, 400);
+      }
+
+      const accessToken = await getGoogleAccessToken(env);
+      const adminDoc = await firestoreGetDoc(env, accessToken, `admins/${encodeURIComponent(caller.uid)}`);
+      if (!adminDoc.exists) {
+        return jsonResponse({ error: 'Forbidden: Admin access required' }, 403);
+      }
+
+      const [staffDoc, staffAdminDoc] = await Promise.all([
+        firestoreGetDoc(env, accessToken, `users/${encodeURIComponent(staffUid)}`),
+        firestoreGetDoc(env, accessToken, `admins/${encodeURIComponent(staffUid)}`),
+      ]);
+      if (!staffDoc.exists || staffAdminDoc.exists) {
+        return jsonResponse({ error: 'Staff profile not found' }, 404);
+      }
+      if (staffDoc.fields?.approvalStatus?.stringValue !== 'approved') {
+        return jsonResponse({ error: 'Staff member is not approved' }, 409);
+      }
+
+      await notifyStaffOfApproval(
+        env,
+        accessToken,
+        {
+          uid: staffUid,
+          email: staffDoc.fields?.email?.stringValue || 'unknown@lenschoose.app',
+          emailVerified: true,
+          displayName: staffDoc.fields?.displayName?.stringValue || 'Optician',
+          photoURL: staffDoc.fields?.photoURL?.stringValue || '',
+          createdAtMs: Date.now(),
+          providerIds: ['google.com'],
+        },
+        Date.now(),
+      );
+      return jsonResponse({ ok: true, staffUid });
+    }
+
+    if (pathname === '/release-notify') {
+      if (!env.RELEASE_TRIGGER_SECRET) {
+        return jsonResponse({ error: 'Release trigger secret not configured' }, 503);
+      }
+      const authHeader = request.headers.get('Authorization') || '';
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!provided || !timingSafeEqualStr(provided, env.RELEASE_TRIGGER_SECRET)) {
+        return jsonResponse({ error: 'Unauthorized release trigger' }, 401);
+      }
+
+      let relBody: ReleaseNotifyBody;
+      try {
+        relBody = (await request.json()) as ReleaseNotifyBody;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      if (!relBody.versionName || !Number.isInteger(relBody.versionCode) || relBody.versionCode <= 0) {
+        return jsonResponse({ error: 'Invalid release metadata' }, 400);
+      }
+
+      // Verify release is live & publicly downloadable via GitHub Releases CDN (avoids api.github.com shared-IP rate limits)
+      const vjsonRes = await fetch(
+        `https://github.com/dev-afrith/lenschoose-releases/releases/download/v${encodeURIComponent(relBody.versionName)}/version.json`,
+        { headers: { 'User-Agent': 'LensChoose-Release-Notifier' } },
+      );
+      if (!vjsonRes.ok) {
+        return jsonResponse({ error: `Unable to verify GitHub release (${vjsonRes.status})` }, 502);
+      }
+      const vjsonText = (await vjsonRes.text()).replace(/^\uFEFF/, '');
+      const vjson = JSON.parse(vjsonText) as {
+        versionCode?: number;
+        versionName?: string;
+        apkUrl?: string;
+        sha256?: string;
+      };
+      if (
+        vjson.versionName !== relBody.versionName ||
+        Number(vjson.versionCode) !== relBody.versionCode ||
+        !vjson.apkUrl ||
+        !/^[a-fA-F0-9]{64}$/.test(vjson.sha256 || '')
+      ) {
+        return jsonResponse({ error: 'GitHub release verification failed' }, 409);
+      }
+
+      const allowTokensRaw = (env.RELEASE_NOTIFY_ALLOWED_TOKEN_IDS || '').trim();
+      const dedupKey = `release_v${relBody.versionCode}_${allowTokensRaw || 'all'}`;
+      const limitErr = await checkRateLimitAndDedup('release_bot', dedupKey);
+      if (limitErr) {
+        return jsonResponse({ error: limitErr }, 429);
+      }
+
+      const accessToken = await getGoogleAccessToken(env);
+      const users = await firestoreListCollectionIds(env, accessToken, 'users');
+      const allowlistRaw = (env.RELEASE_NOTIFY_ALLOWED_UIDS || '').trim();
+      const allowedUids = allowlistRaw
+        ? new Set(allowlistRaw.split(',').map((s) => s.trim()).filter(Boolean))
+        : null;
+      const allowedTokenIds = allowTokensRaw
+        ? new Set(allowTokensRaw.split(',').map((s) => s.trim()).filter(Boolean))
+        : null;
+      const title = 'New Update Available';
+      const bodyText = `LensChoose v${relBody.versionName} is now available. Tap to download and use the latest version.`;
+      let sentCount = 0;
+      let failedCount = 0;
+      let skippedCount = 0;
+
+      for (const u of users) {
+        if (!u.id) continue;
+        if (allowedUids && !allowedUids.has(u.id)) {
+          skippedCount++;
+          continue;
+        }
+        const role = u.fields?.role?.stringValue;
+        const approval = u.fields?.approvalStatus?.stringValue;
+        const isApproved = role === 'admin' || !approval || approval === 'approved';
+        if (!isApproved) {
+          skippedCount++;
+          continue;
+        }
+
+        const tokens = await firestoreListFcmTokens(env, accessToken, u.id);
+        for (const t of tokens) {
+          const tokenId = t.name.split('/').pop() || '';
+          if (allowedTokenIds && !allowedTokenIds.has(tokenId)) {
+            skippedCount++;
+            continue;
+          }
+          if (typeof t.appVersionCode === 'number' && t.appVersionCode >= relBody.versionCode) {
+            skippedCount++;
+            continue;
+          }
+          const outcome = await sendFcmMessage(env, accessToken, t.token, title, bodyText, {
+            type: 'app_update',
+            versionCode: String(relBody.versionCode),
+            versionName: relBody.versionName,
+          }, t.appVersionCode);
+          if (outcome === 'sent') sentCount++;
+          else failedCount++;
+        }
+      }
+
+      return jsonResponse({
+        ok: true,
+        versionName: relBody.versionName,
+        sentCount,
+        failedCount,
+        skippedCount,
+      });
+    }
+
+    const authHeader = request.headers.get('Authorization') || '';
+    if (!authHeader.startsWith('Bearer ')) {
+      return jsonResponse({ error: 'Missing Bearer token' }, 401);
+    }
+    const idToken = authHeader.slice(7).trim();
+
+    let caller: VerifiedFirebaseToken;
+    try {
+      caller = await verifyFirebaseIdToken(idToken, env.FIREBASE_PROJECT_ID);
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Invalid Firebase ID token' },
+        401,
+      );
+    }
+
+    // --- Route: /feedback-notify (Staff feedback submission -> Admin-only push) ---
+    if (pathname === '/feedback-notify') {
+      let fbBody: FeedbackNotifyBody;
+      try {
+        fbBody = (await request.json()) as FeedbackNotifyBody;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      if (!fbBody.feedbackId || !/^[a-zA-Z0-9_-]{1,128}$/.test(fbBody.feedbackId)) {
+        return jsonResponse({ error: 'Invalid feedbackId' }, 400);
+      }
+
+      const accessToken = await getGoogleAccessToken(env);
+
+      const [callerAdmin, callerUser] = await Promise.all([
+        firestoreGetDoc(env, accessToken, `admins/${caller.uid}`),
+        firestoreGetDoc(env, accessToken, `users/${caller.uid}`),
+      ]);
+      const callerApproved =
+        callerAdmin.exists ||
+        (callerUser.exists &&
+          (!callerUser.fields?.approvalStatus?.stringValue ||
+            callerUser.fields.approvalStatus.stringValue === 'approved'));
+      if (!callerApproved) {
+        return jsonResponse({ error: 'Forbidden: Approved staff required' }, 403);
+      }
+
+      const fbDoc = await firestoreGetDoc(env, accessToken, `feedbackSubmissions/${fbBody.feedbackId}`);
+      if (!fbDoc.exists || fbDoc.fields?.uid?.stringValue !== caller.uid) {
+        return jsonResponse({ error: 'Feedback record not found or ownership mismatch' }, 403);
+      }
+
+      const dedupErr = await checkRateLimitAndDedup(caller.uid, `fb_${fbBody.feedbackId}`);
+      if (dedupErr) {
+        return jsonResponse({ error: dedupErr }, 429);
+      }
+
+      const submitterName = (
+        fbDoc.fields?.userName?.stringValue ||
+        callerUser.fields?.displayName?.stringValue ||
+        'Staff Member'
+      ).slice(0, 80);
+
+      const admins = await firestoreListCollectionIds(env, accessToken, 'admins');
+      let sentCount = 0;
+      for (const adm of admins) {
+        if (!adm.id || adm.id === caller.uid) continue;
+        const tokens = await firestoreListFcmTokens(env, accessToken, adm.id);
+        for (const t of tokens) {
+          const outcome = await sendFcmMessage(
+            env,
+            accessToken,
+            t.token,
+            'New Feedback Received',
+            `New feedback received from ${submitterName}. Tap to view.`,
+            {
+              type: 'feedback',
+              feedbackId: fbBody.feedbackId,
+              notificationId: fbBody.notificationId || '',
+            },
+            t.appVersionCode,
+          );
+          if (outcome === 'sent') sentCount++;
+        }
+      }
+
+      return jsonResponse({ ok: true, feedbackId: fbBody.feedbackId, sentCount });
+    }
+
+    let body: SendRequestBody;
+    try {
+      body = (await request.json()) as SendRequestBody;
+    } catch {
+      return jsonResponse({ error: 'Invalid JSON body' }, 400);
+    }
+
+    if (
+      !body.notificationId ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(body.notificationId) ||
+      !body.title?.trim() ||
+      !body.message?.trim() ||
+      !Array.isArray(body.recipientUids) ||
+      body.recipientUids.length === 0 ||
+      body.recipientUids.length > MAX_RECIPIENTS
+    ) {
+      return jsonResponse({ error: 'Invalid notification payload' }, 400);
+    }
+
+    let accessToken: string;
+    try {
+      accessToken = await getGoogleAccessToken(env);
+    } catch (err) {
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Service account auth failed' },
+        500,
+      );
+    }
+
+    // Server-side Admin authorization strictly via Firestore /admins/{uid}
+    const adminDoc = await firestoreGetDoc(env, accessToken, `admins/${caller.uid}`);
+    if (!adminDoc.exists) {
+      return jsonResponse({ error: 'Forbidden: Admin access required' }, 403);
+    }
+
+    // Verify notification record exists and belongs to caller
+    const notifDoc = await firestoreGetDoc(env, accessToken, `notifications/${body.notificationId}`);
+    if (!notifDoc.exists || notifDoc.fields?.senderUid?.stringValue !== caller.uid) {
+      return jsonResponse({ error: 'Notification record not found or sender mismatch' }, 403);
+    }
+
+    const limitErr = await checkRateLimitAndDedup(caller.uid, body.notificationId);
+    if (limitErr) {
+      return jsonResponse({ error: limitErr }, 429);
+    }
+
+    const allowedRecipientSet = new Set(
+      (notifDoc.fields?.recipientUids?.arrayValue?.values ?? [])
+        .map((v) => v.stringValue || '')
+        .filter(Boolean),
+    );
+
+    // Validate recipients against notification recipientUids + current approval status
+    const uniqueUids = Array.from(new Set(body.recipientUids)).filter(
+      (id) => /^[a-zA-Z0-9_-]{1,128}$/.test(id) && allowedRecipientSet.has(id),
+    );
+    let sentCount = 0;
+    let skippedCount = 0;
+    let invalidTokenCount = 0;
+
+    for (const uid of uniqueUids) {
+      const userDoc = await firestoreGetDoc(env, accessToken, `users/${uid}`);
+      if (!userDoc.exists) {
+        skippedCount++;
+        continue;
+      }
+      const role = userDoc.fields?.role?.stringValue;
+      const approval = userDoc.fields?.approvalStatus?.stringValue;
+      const isApproved = role === 'admin' || !approval || approval === 'approved';
+      if (!isApproved) {
+        skippedCount++;
+        continue;
+      }
+
+      const tokens = await firestoreListFcmTokens(env, accessToken, uid);
+      for (const tokenObj of tokens) {
+        const outcome = await sendFcmMessage(
+          env,
+          accessToken,
+          tokenObj.token,
+          body.title.trim(),
+          body.message.trim(),
+          {
+            notificationId: body.notificationId,
+            ...(body.type ? { type: String(body.type).slice(0, 40) } : {}),
+            ...(body.feedbackId ? { feedbackId: String(body.feedbackId).slice(0, 128) } : {}),
+          },
+          tokenObj.appVersionCode,
+        );
+        if (outcome === 'sent') sentCount++;
+        else if (outcome === 'invalid') invalidTokenCount++;
+      }
+    }
+
+    return jsonResponse({
+      ok: true,
+      notificationId: body.notificationId,
+      sentCount,
+      skippedCount,
+      invalidTokenCount,
+    });
+  },
+};

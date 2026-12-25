@@ -1,0 +1,233 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn();
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'ishwaryasaravanakumar1@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'role', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!data.keys().hasAll(['photoURL']) || (data.photoURL is string && data.photoURL.size() <= 1000))
+        && data.role in ['admin', 'user']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isValidId(data.grantedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBrand(data) {
+      return data.keys().hasAll(['name', 'baseCost', 'description', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'baseCost', 'description', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (data.baseCost is int || data.baseCost is float) && data.baseCost >= 0 && data.baseCost <= 1000000
+        && data.description is string && data.description.size() <= 300
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBenefitImage(data) {
+      return data.keys().hasAll(['category', 'title', 'subtitle', 'imageUrl', 'sortOrder', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['category', 'title', 'subtitle', 'imageUrl', 'sortOrder', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.category in ['coating', 'design']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.subtitle is string && data.subtitle.size() <= 240
+        && data.imageUrl is string && data.imageUrl.size() <= 350000
+        && (data.sortOrder is int || data.sortOrder is float) && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminSetting(data) {
+      return data.keys().hasAll(['passcodeHash', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['passcodeHash', 'updatedBy', 'updatedAt'])
+        && data.passcodeHash is string && data.passcodeHash.size() >= 16 && data.passcodeHash.size() <= 128
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCalculationLog(data) {
+      return data.keys().hasAll(['ownerId', 'mode', 'brandCount', 'summaryText', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'mode', 'brandCount', 'summaryText', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.mode in ['single', 'multi']
+        && (data.brandCount is int || data.brandCount is float) && data.brandCount >= 1 && data.brandCount <= 10
+        && data.summaryText is string && data.summaryText.size() >= 1 && data.summaryText.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser();
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (incoming().role == 'user' || isAdmin());
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidId(existing().uid)
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'updatedAt'])
+            && incoming().updatedAt == request.time
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isVerifiedUser();
+
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidAdminRecord(incoming(), userId)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    match /brands/{brandId} {
+      allow get: if isValidId(brandId) && isVerifiedUser() && (resource.data.isActive == true || isAdmin());
+      allow list: if isVerifiedUser();
+
+      allow create: if isValidId(brandId)
+        && isAdmin()
+        && isValidBrand(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(brandId)
+        && isAdmin()
+        && isValidBrand(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseCost', 'description', 'isActive', 'updatedAt']);
+
+      allow delete: if isValidId(brandId) && isAdmin();
+    }
+
+    match /benefitImages/{benefitId} {
+      allow get: if isValidId(benefitId) && isVerifiedUser() && (resource.data.isActive == true || isAdmin());
+      allow list: if isVerifiedUser();
+
+      allow create: if isValidId(benefitId)
+        && isAdmin()
+        && isValidBenefitImage(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(benefitId)
+        && isAdmin()
+        && isValidBenefitImage(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'subtitle', 'imageUrl', 'sortOrder', 'isActive', 'updatedAt']);
+
+      allow delete: if isValidId(benefitId) && isAdmin();
+    }
+
+    match /adminSettings/{settingId} {
+      allow get: if isValidId(settingId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(settingId)
+        && isAdmin()
+        && isValidAdminSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(settingId)
+        && isAdmin()
+        && isValidAdminSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['passcodeHash', 'updatedBy', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    match /calculations/{calcId} {
+      allow get: if isValidId(calcId) && isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow list: if isVerifiedUser();
+
+      allow create: if isValidId(calcId)
+        && isVerifiedUser()
+        && isValidCalculationLog(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(calcId) && isVerifiedUser() && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+  }
+}

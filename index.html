@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>LensChoose — Optical Lens & Multi-Brand Calculation Suite</title>
+    <meta name="description" content="Precision optical lens & specs cost calculator with Excel-style multi-brand comparison, Admin brand management, and real-time Firebase sync." />
+    <meta property="og:title" content="LensChoose — Optical Lens & Multi-Brand Calculation Suite" />
+    <meta property="og:description" content="Precision optical lens & specs cost calculator with Excel-style multi-brand comparison, Admin brand management, and real-time Firebase sync." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#071124" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="LensChoose" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <style>
+      #lc-boot-shell {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        min-height: 100vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        text-align: center;
+        background-color: #071124;
+        color: #f8fafc;
+        font-family: system-ui, -apple-system, sans-serif;
+      }
+      #lc-boot-spinner {
+        width: 28px;
+        height: 28px;
+        border: 3px solid rgba(96, 165, 250, 0.25);
+        border-top-color: #60a5fa;
+        border-radius: 50%;
+        animation: lc-spin 0.8s linear infinite;
+        margin-bottom: 14px;
+      }
+      @keyframes lc-spin {
+        to { transform: rotate(360deg); }
+      }
+    </style>
+  </head>
+  <body class="antialiased">
+    <div id="root">
+      <div id="lc-boot-shell">
+        <div id="lc-boot-spinner"></div>
+        <div style="font-size: 18px; font-weight: 700; margin-bottom: 6px;">LensChoose</div>
+        <div id="lc-boot-status" style="font-size: 13px; color: #a8b8cd;">Loading application...</div>
+        <div id="lc-boot-error" style="display: none; margin-top: 16px; max-width: 360px; background: #0d1b36; border: 1px solid #1e355e; border-radius: 12px; padding: 16px;">
+          <div style="font-size: 14px; font-weight: 600; color: #fecaca; margin-bottom: 6px;">Unable to start LensChoose</div>
+          <div id="lc-boot-error-msg" style="font-size: 12px; color: #d8e2ef; word-break: break-word; margin-bottom: 12px;"></div>
+          <button type="button" onclick="window.location.reload()" style="background: #2563eb; color: #ffffff; border: 0; border-radius: 8px; padding: 8px 16px; font-size: 13px; font-weight: 600; cursor: pointer;">Reload Application</button>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        if (typeof globalThis === 'undefined') {
+          window.globalThis = window;
+        }
+        if (!Object.hasOwn) {
+          Object.hasOwn = function (obj, prop) {
+            return obj != null && Object.prototype.hasOwnProperty.call(obj, prop);
+          };
+        }
+        if (!Array.prototype.at) {
+          Array.prototype.at = function (n) {
+            var k = n >= 0 ? n : this.length + n;
+            return k >= 0 && k < this.length ? this[k] : undefined;
+          };
+        }
+        if (!String.prototype.replaceAll) {
+          String.prototype.replaceAll = function (search, replacement) {
+            return this.split(search).join(replacement);
+          };
+        }
+
+        function showBootError(msg) {
+          if (window.__LC_APP_MOUNTED__) return;
+          var spinner = document.getElementById('lc-boot-spinner');
+          var status = document.getElementById('lc-boot-status');
+          var box = document.getElementById('lc-boot-error');
+          var msgEl = document.getElementById('lc-boot-error-msg');
+          if (spinner) spinner.style.display = 'none';
+          if (status) status.style.display = 'none';
+          if (msgEl) msgEl.textContent = msg || 'Startup failed. Please reload the app.';
+          if (box) box.style.display = 'block';
+        }
+
+        window.addEventListener('error', function (e) {
+          var msg = (e && (e.message || (e.error && e.error.message))) || 'Script load or execution error.';
+          showBootError(msg);
+        });
+        window.addEventListener('unhandledrejection', function (e) {
+          var reason = e && e.reason;
+          var msg = (reason && reason.message) || (typeof reason === 'string' ? reason : 'Initialization error.');
+          showBootError(msg);
+        });
+        window.setTimeout(function () {
+          if (!window.__LC_APP_MOUNTED__) {
+            showBootError('Application startup timed out on this WebView.');
+          }
+        }, 12000);
+      })();
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

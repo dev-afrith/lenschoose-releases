@@ -1,0 +1,13 @@
+name = "lenschoose-notifications"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+[vars]
+FIREBASE_PROJECT_ID = "lenschoose"
+FIREBASE_DATABASE_ID = "(default)"
+REGISTRATION_RECOVERY_START_AT = "2026-12-11T00:00:00.000Z"
+
+# One-hour cadence gives Cloudflare Free Cron the documented 15-minute CPU
+# allowance. A sub-hour cadence is limited to 10 ms per scheduled invocation.
+[triggers]
+crons = ["0 * * * *"]

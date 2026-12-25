@@ -1,0 +1,538 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Require verified Google email identity
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser()
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+    // Existing legacy staff profiles (without approvalStatus) remain approved;
+    // new users require explicit approvalStatus == 'approved'.
+    function isApprovedStaff() {
+      return isAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        (
+          !('approvalStatus' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.approvalStatus == 'approved'
+        )
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'theme', 'showLastActive', 'role', 'approvalStatus', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!data.keys().hasAll(['photoURL']) || (data.photoURL is string && data.photoURL.size() <= 2000))
+        && (!data.keys().hasAll(['theme']) || (data.theme is string && data.theme.size() <= 40))
+        && (!data.keys().hasAll(['showLastActive']) || data.showLastActive is bool)
+        && data.role in ['admin', 'user']
+        && (!data.keys().hasAll(['approvalStatus']) || data.approvalStatus in ['pending', 'approved', 'rejected', 'revoked'])
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStaffRemovalTombstone(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'removedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'removedBy', 'createdAt'])
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isValidId(data.removedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAdminRecord(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
+        && isValidId(data.grantedBy)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBrand(data) {
+      return data.keys().hasAll(['name', 'baseCost', 'description', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['name', 'baseCost', 'description', 'isActive', 'priorityOrder', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && (data.baseCost is int || data.baseCost is float) && data.baseCost >= 0 && data.baseCost <= 1000000
+        && data.description is string && data.description.size() <= 300
+        && data.isActive is bool
+        && (!data.keys().hasAll(['priorityOrder']) || ((data.priorityOrder is int || data.priorityOrder is float) && data.priorityOrder >= 0 && data.priorityOrder <= 10000))
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['title', 'message', 'senderUid', 'senderName', 'senderEmail', 'targetType', 'recipientUids', 'recipientCount', 'createdAt'])
+        && data.keys().hasOnly(['title', 'message', 'senderUid', 'senderName', 'senderEmail', 'targetType', 'recipientUids', 'recipientCount', 'type', 'feedbackId', 'createdAt'])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 2000
+        && isValidId(data.senderUid)
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+        && data.senderEmail is string && data.senderEmail.size() <= 200
+        && data.targetType in ['all', 'selected']
+        && data.recipientUids is list && data.recipientUids.size() >= 1 && data.recipientUids.size() <= 500
+        && (data.recipientCount is int || data.recipientCount is float) && data.recipientCount >= 1 && data.recipientCount <= 500
+        && (!data.keys().hasAll(['type']) || (data.type is string && data.type.size() <= 40))
+        && (!data.keys().hasAll(['feedbackId']) || (data.feedbackId is string && data.feedbackId.size() <= 128))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCoatingCategory(data) {
+      return data.keys().hasAll(['title', 'sortOrder', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['title', 'legacyKey', 'sortOrder', 'isActive', 'allowManualPricing', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 60
+        && (!data.keys().hasAll(['legacyKey']) || data.legacyKey == null || data.legacyKey in ['arc', 'blucut', 'blucutPremium', 'photochrom', 'uv', 'photochromPremium'])
+        && (data.sortOrder is int || data.sortOrder is float) && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.isActive is bool
+        && (!data.keys().hasAll(['allowManualPricing']) || data.allowManualPricing is bool)
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCoatingVariation(data) {
+      return data.keys().hasAll(['categoryId', 'title', 'price', 'appliesToAllBrands', 'brandIds', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['categoryId', 'title', 'price', 'sortOrder', 'appliesToAllBrands', 'brandIds', 'brandPriceOverrides', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && isValidId(data.categoryId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 80
+        && (data.price is int || data.price is float) && data.price >= 0 && data.price <= 1000000
+        && (!data.keys().hasAll(['sortOrder']) || ((data.sortOrder is int || data.sortOrder is float) && data.sortOrder >= 0 && data.sortOrder <= 10000))
+        && data.appliesToAllBrands is bool
+        && data.brandIds is list && data.brandIds.size() <= 200
+        && (!data.keys().hasAll(['brandPriceOverrides']) || data.brandPriceOverrides is map)
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationRecipient(data, recipientId) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'read', 'readAt', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'photoURL', 'read', 'readAt', 'createdAt'])
+        && isValidId(data.uid)
+        && data.uid == recipientId
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() <= 200
+        && (!data.keys().hasAll(['photoURL']) || (data.photoURL is string && data.photoURL.size() <= 2000))
+        && data.read is bool
+        && (data.readAt == null || data.readAt is timestamp)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBenefitImage(data) {
+      return data.keys().hasAll(['category', 'title', 'subtitle', 'imageUrl', 'sortOrder', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['category', 'title', 'subtitle', 'imageUrl', 'sortOrder', 'isActive', 'createdBy', 'createdAt', 'updatedAt'])
+        && data.category in ['coating', 'design']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 100
+        && data.subtitle is string && data.subtitle.size() <= 240
+        && data.imageUrl is string && data.imageUrl.size() <= 350000
+        && (data.sortOrder is int || data.sortOrder is float) && data.sortOrder >= 0 && data.sortOrder <= 1000
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminSetting(data) {
+      return data.keys().hasAll(['passcodeHash', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['passcodeHash', 'updatedBy', 'updatedAt'])
+        && data.passcodeHash is string && data.passcodeHash.size() >= 16 && data.passcodeHash.size() <= 128
+        && isValidId(data.updatedBy)
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCalculationLog(data) {
+      return data.keys().hasAll(['ownerId', 'mode', 'brandCount', 'summaryText', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'mode', 'brandCount', 'summaryText', 'createdAt'])
+        && isValidId(data.ownerId)
+        && data.mode in ['single', 'multi']
+        && (data.brandCount is int || data.brandCount is float) && data.brandCount >= 1 && data.brandCount <= 10
+        && data.summaryText is string && data.summaryText.size() >= 1 && data.summaryText.size() <= 500
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      // New Google users can request access with role == 'user' and approvalStatus == 'pending'.
+      // Admins can create approved profiles or their own profile.
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && !exists(/databases/$(database)/documents/staffRegistrationTombstones/$(userId))
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin()
+          || (
+            isOwner(userId)
+            && request.auth.token.email is string
+            && incoming().email.lower() == request.auth.token.email.lower()
+            && incoming().role == 'user'
+            && incoming().approvalStatus == 'pending'
+          )
+        );
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidId(existing().uid)
+        && (
+          (
+            isAdmin()
+            && isValidUserProfile(incoming(), userId)
+            && incoming().createdAt == existing().createdAt
+            && (
+              incoming().updatedAt == request.time
+              || (
+                incoming().keys().hasAll(['showLastActive'])
+                && incoming().showLastActive == false
+                && (incoming().updatedAt == existing().createdAt || incoming().updatedAt == existing().updatedAt)
+              )
+            )
+          )
+          || (
+            isOwner(userId)
+            && request.auth.token.email is string
+            && incoming().email.lower() == request.auth.token.email.lower()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'photoURL', 'theme', 'updatedAt'])
+            && incoming().updatedAt == request.time
+          )
+        );
+
+      // Physical removal must be an explicit atomic admin operation. Older APKs
+      // that only delete /users/{uid} are denied and cannot bypass the tombstone.
+      allow delete: if isValidId(userId)
+        && isAdmin()
+        && existsAfter(/databases/$(database)/documents/staffRegistrationTombstones/$(userId))
+        && getAfter(/databases/$(database)/documents/staffRegistrationTombstones/$(userId)).data.removedBy == request.auth.uid;
+
+      match /fcmTokens/{tokenId} {
+        allow get, list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create, update: if isValidId(userId) && isValidId(tokenId) && isApprovedStaff() && isOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(tokenId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    match /staffRegistrationTombstones/{userId} {
+      allow get: if isValidId(userId) && isAdmin();
+      allow list: if false;
+      // Set together with a profile deletion in one admin batch. This makes
+      // profile deletion durable intent that both old clients and recovery honor.
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidStaffRemovalTombstone(incoming(), userId)
+        && exists(/databases/$(database)/documents/users/$(userId))
+        && !existsAfter(/databases/$(database)/documents/users/$(userId))
+        && incoming().removedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      // An admin can explicitly clear a prior removal decision before a future
+      // intentional re-registration; automated recovery never clears it.
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    match /admins/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+
+      allow create: if isValidId(userId)
+        && isAdmin()
+        && isValidAdminRecord(incoming(), userId)
+        && incoming().grantedBy == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(userId) && isAdmin() && userId != request.auth.uid;
+    }
+
+    match /brands/{brandId} {
+      allow get: if isValidId(brandId) && isApprovedStaff() && (resource.data.isActive == true || isAdmin());
+      allow list: if isAdmin() || (isApprovedStaff() && resource.data.isActive == true);
+
+      allow create: if isValidId(brandId)
+        && isAdmin()
+        && isValidBrand(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(brandId)
+        && isAdmin()
+        && isValidBrand(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseCost', 'description', 'isActive', 'priorityOrder', 'updatedAt']);
+
+      allow delete: if isValidId(brandId) && isAdmin();
+    }
+
+    match /benefitImages/{benefitId} {
+      allow get: if isValidId(benefitId) && isApprovedStaff() && (resource.data.isActive == true || isAdmin());
+      allow list: if isAdmin() || (isApprovedStaff() && resource.data.isActive == true);
+
+      allow create: if isValidId(benefitId)
+        && isAdmin()
+        && isValidBenefitImage(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(benefitId)
+        && isAdmin()
+        && isValidBenefitImage(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['category', 'title', 'subtitle', 'imageUrl', 'sortOrder', 'isActive', 'updatedAt']);
+
+      allow delete: if isValidId(benefitId) && isAdmin();
+    }
+
+    match /adminSettings/{settingId} {
+      allow get: if isValidId(settingId) && isAdmin();
+      allow list: if isAdmin();
+
+      allow create: if isValidId(settingId)
+        && isAdmin()
+        && isValidAdminSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(settingId)
+        && isAdmin()
+        && isValidAdminSetting(incoming())
+        && incoming().updatedBy == request.auth.uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['passcodeHash', 'updatedBy', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    match /calculations/{calcId} {
+      allow get: if isValidId(calcId) && isApprovedStaff() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow list: if isAdmin() || (isApprovedStaff() && resource.data.ownerId == request.auth.uid);
+
+      allow create: if isValidId(calcId)
+        && isApprovedStaff()
+        && isValidCalculationLog(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if false;
+      allow delete: if isValidId(calcId) && isApprovedStaff() && (resource.data.ownerId == request.auth.uid || isAdmin());
+    }
+
+    match /notifications/{notifId} {
+      allow get: if isValidId(notifId) && (isAdmin() || (isApprovedStaff() && request.auth.uid in resource.data.recipientUids));
+      allow list: if isAdmin() || (isApprovedStaff() && request.auth.uid in resource.data.recipientUids);
+
+      allow create: if isValidId(notifId)
+        && (
+          (
+            isAdmin()
+            && isValidNotification(incoming())
+            && incoming().senderUid == request.auth.uid
+            && incoming().createdAt == request.time
+          ) || (
+            isApprovedStaff()
+            && isValidNotification(incoming())
+            && incoming().senderUid == request.auth.uid
+            && incoming().targetType == 'selected'
+            && incoming().title == 'New Staff Feedback'
+            && incoming().createdAt == request.time
+          )
+        );
+
+      allow update, delete: if false;
+
+      match /recipients/{recipientId} {
+        allow get: if isValidId(notifId) && isValidId(recipientId) && (isAdmin() || (isApprovedStaff() && isOwner(recipientId)));
+        allow list: if isAdmin();
+
+        allow create: if isValidId(notifId)
+          && isValidId(recipientId)
+          && (
+            isAdmin() ||
+            (
+              isApprovedStaff()
+              && exists(/databases/$(database)/documents/admins/$(recipientId))
+              && get(/databases/$(database)/documents/notifications/$(notifId)).data.senderUid == request.auth.uid
+              && get(/databases/$(database)/documents/notifications/$(notifId)).data.title == 'New Staff Feedback'
+            )
+          )
+          && isValidNotificationRecipient(incoming(), recipientId)
+          && incoming().read == false
+          && incoming().createdAt == request.time;
+
+        allow update: if isValidId(notifId)
+          && isValidId(recipientId)
+          && isApprovedStaff()
+          && isOwner(recipientId)
+          && incoming().diff(existing()).affectedKeys().hasOnly(['read', 'readAt'])
+          && incoming().read is bool
+          && incoming().readAt == request.time;
+
+        allow delete: if false;
+      }
+    }
+
+    match /accountDeletionRequests/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create, update: if isValidId(userId)
+        && isOwner(userId)
+        && incoming().keys().hasAll(['uid', 'email', 'reason', 'status', 'requestedAt'])
+        && incoming().keys().hasOnly(['uid', 'email', 'displayName', 'reason', 'status', 'requestedAt'])
+        && incoming().uid == request.auth.uid
+        && incoming().email is string && incoming().email.size() <= 200
+        && incoming().reason is string && incoming().reason.size() <= 500
+        && incoming().status == 'pending'
+        && incoming().requestedAt == request.time;
+      allow delete: if isAdmin();
+    }
+
+    match /feedbackSubmissions/{feedbackId} {
+      function isValidFeedbackCategory(cat) {
+        return cat in ['App Issue', 'Clinic Issue', 'Workplace Complaint', 'Suggestion', 'Other'];
+      }
+      function isValidFeedbackStatus(st) {
+        return st in ['Pending', 'In Progress', 'Solved', 'Denied'];
+      }
+
+      allow get: if isValidId(feedbackId) && (
+        isAdmin() || (isApprovedStaff() && resource.data.uid == request.auth.uid)
+      );
+      allow list: if isAdmin() || (isApprovedStaff() && resource.data.uid == request.auth.uid);
+
+      allow create: if isValidId(feedbackId)
+        && isApprovedStaff()
+        && incoming().keys().hasAll([
+          'referenceNumber', 'uid', 'userName', 'userEmail', 'category',
+          'subject', 'description', 'status', 'adminResponse', 'history',
+          'createdAt', 'updatedAt'
+        ])
+        && incoming().keys().hasOnly([
+          'referenceNumber', 'uid', 'userName', 'userEmail', 'category',
+          'subject', 'description', 'status', 'adminResponse', 'denialReason',
+          'history', 'createdAt', 'updatedAt', 'resolvedAt'
+        ])
+        && incoming().uid == request.auth.uid
+        && incoming().referenceNumber is string && incoming().referenceNumber.size() >= 6 && incoming().referenceNumber.size() <= 32
+        && incoming().userName is string && incoming().userName.size() >= 1 && incoming().userName.size() <= 120
+        && incoming().userEmail is string && incoming().userEmail.size() >= 3 && incoming().userEmail.size() <= 200
+        && isValidFeedbackCategory(incoming().category)
+        && incoming().subject is string && incoming().subject.size() >= 1 && incoming().subject.size() <= 150
+        && incoming().description is string && incoming().description.size() >= 1 && incoming().description.size() <= 2000
+        && incoming().status == 'Pending'
+        && incoming().adminResponse == ''
+        && incoming().history is list && incoming().history.size() <= 50
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(feedbackId)
+        && isAdmin()
+        && incoming().uid == existing().uid
+        && incoming().referenceNumber == existing().referenceNumber
+        && incoming().userEmail == existing().userEmail
+        && incoming().createdAt == existing().createdAt
+        && isValidFeedbackStatus(incoming().status)
+        && incoming().adminResponse is string && incoming().adminResponse.size() <= 2000
+        && (incoming().status != 'Denied' || (incoming().denialReason is string && incoming().denialReason.size() >= 3 && incoming().denialReason.size() <= 500))
+        && incoming().updatedByUid == request.auth.uid
+        && incoming().updatedByName is string && incoming().updatedByName.size() >= 1 && incoming().updatedByName.size() <= 120
+        && incoming().history is list && incoming().history.size() <= 50
+        && incoming().updatedAt == request.time;
+
+      allow delete: if false;
+    }
+
+    function isDefaultCoatingCategory(categoryId) {
+      return categoryId in [
+        'cat_arc',
+        'cat_blucut',
+        'cat_blucut_premium',
+        'cat_photochrom',
+        'cat_uv',
+        'cat_photochrom_premium'
+      ];
+    }
+
+    match /coatingCategories/{categoryId} {
+      allow get: if isValidId(categoryId) && (isAdmin() || (isApprovedStaff() && resource.data.isActive == true));
+      allow list: if isAdmin() || (isApprovedStaff() && resource.data.isActive == true);
+      allow create: if isValidId(categoryId)
+        && isAdmin()
+        && isValidCoatingCategory(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(categoryId)
+        && isAdmin()
+        && isValidCoatingCategory(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && (!isDefaultCoatingCategory(categoryId) || incoming().legacyKey == existing().legacyKey)
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(categoryId) && isAdmin() && !isDefaultCoatingCategory(categoryId);
+    }
+
+    match /coatingVariations/{variationId} {
+      allow get: if isValidId(variationId) && (isAdmin() || (isApprovedStaff() && resource.data.isActive == true));
+      allow list: if isAdmin() || (isApprovedStaff() && resource.data.isActive == true);
+      allow create: if isValidId(variationId)
+        && isAdmin()
+        && isValidCoatingVariation(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(variationId)
+        && isAdmin()
+        && isValidCoatingVariation(incoming())
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidId(variationId) && isAdmin();
+    }
+  }
+}

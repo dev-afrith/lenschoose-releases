@@ -1,0 +1,8 @@
+{
+  "name": "LensChoose ",
+  "description": "Spreadsheet-style interface for simultaneous multi-brand lens cost calculations and comparisons.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

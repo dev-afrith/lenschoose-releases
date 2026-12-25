@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">LensChoose</string>
+    <string name="title_activity_main">LensChoose</string>
+    <string name="package_name">com.lenschoose.app</string>
+    <string name="custom_url_scheme">com.lenschoose.app</string>
+</resources>
