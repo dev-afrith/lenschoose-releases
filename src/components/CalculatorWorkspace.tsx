@@ -25,12 +25,14 @@ interface CalculatorWorkspaceProps {
   session: CalculatorSessionState;
   setSession: React.Dispatch<React.SetStateAction<CalculatorSessionState>>;
   onOpenBenefits: (tab: 'coating-benefits' | 'design-benefits') => void;
+  registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
 }
 
 export function CalculatorWorkspace({
   session,
   setSession,
   onOpenBenefits,
+  registerBackHandler,
 }: CalculatorWorkspaceProps) {
   const { user, activeBrands, brands, dataLoading } = useAuth();
   const { confirm } = useConfirm();
@@ -310,6 +312,7 @@ export function CalculatorWorkspace({
             setSession((prev) => ({ ...prev, stage: 'comparison-result' }))
           }
           onRequestReset={() => void handleRequestReset()}
+          registerBackHandler={registerBackHandler}
         />
       )}
 

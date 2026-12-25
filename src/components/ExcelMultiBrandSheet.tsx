@@ -1,8 +1,10 @@
-import { AlertTriangle, BarChart3, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { AlertTriangle, BarChart3, Film, Image as ImageIcon, Plus, RotateCcw, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import {
   type Brand,
   type BrandColumnState,
+  type BrandMediaType,
   computeBrandCosts,
   formatCurrency,
   getVariationPriceForBrand,
@@ -10,6 +12,7 @@ import {
   isVariationApplicableToBrand,
   sanitizeDecimalInput,
 } from '../types/lenschoose';
+import { BrandMediaViewerModal } from './BrandMediaViewerModal';
 
 interface ExcelMultiBrandSheetProps {
   columns: BrandColumnState[];
@@ -20,6 +23,7 @@ interface ExcelMultiBrandSheetProps {
   onRemoveColumn: (columnId: string) => void;
   onCompare: () => void;
   onRequestReset: () => void;
+  registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
 }
 
 export function ExcelMultiBrandSheet({
@@ -31,8 +35,31 @@ export function ExcelMultiBrandSheet({
   onRemoveColumn,
   onCompare,
   onRequestReset,
+  registerBackHandler,
 }: ExcelMultiBrandSheetProps) {
-  const { activeCoatingCategories, coatingVariations, activeCoatingVariations } = useAuth();
+  const {
+    activeCoatingCategories,
+    coatingVariations,
+    activeCoatingVariations,
+    brandMediaByBrandId,
+  } = useAuth();
+  const [viewerState, setViewerState] = useState<{
+    brandId: string;
+    brandName: string;
+    mode: BrandMediaType;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!registerBackHandler) return;
+    registerBackHandler(async () => {
+      if (viewerState) {
+        setViewerState(null);
+        return true;
+      }
+      return false;
+    });
+    return () => registerBackHandler(null);
+  }, [registerBackHandler, viewerState]);
   const selectedIdsByCol = new Map<string, string>();
   columns.forEach((col) => {
     if (col.brandId) {
@@ -301,6 +328,58 @@ export function ExcelMultiBrandSheet({
                     className={`border-r border-[var(--lc-border)] last:border-r-0 font-mono-tabular font-semibold text-[var(--lc-text)] ${cellPad}`}
                   >
                     {diag.isValid ? formatCurrency(diag.costs.baseCost) : '—'}
+                  </td>
+                );
+              })}
+            </tr>
+
+            <tr className="bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)]">
+              <th
+                scope="row"
+                className={`bg-[var(--lc-surface)] border-r-2 border-[var(--lc-border-strong)] text-left font-semibold text-[var(--lc-text)] break-words ${labelPad}`}
+              >
+                Media
+              </th>
+              {groupCols.map((col, localIdx) => {
+                const diag = columnDiagnostics[startIndex + localIdx];
+                const brand = diag.brand;
+                const mediaBucket = brand ? brandMediaByBrandId.get(brand.id) : undefined;
+                const imgCount = mediaBucket?.images.length ?? 0;
+                const vidCount = mediaBucket?.videos.length ?? 0;
+                const disabled = !brand || !brand.isActive;
+                return (
+                  <td
+                    key={col.columnId}
+                    className={`border-r border-[var(--lc-border)] last:border-r-0 ${cellPad}`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => {
+                          if (!brand) return;
+                          setViewerState({ brandId: brand.id, brandName: brand.name, mode: 'image' });
+                        }}
+                        aria-label={`View ${brand?.name ?? 'brand'} images (${imgCount})`}
+                        className="inline-flex items-center justify-center gap-1 flex-1 min-w-[60px] px-1.5 py-1 rounded-md border border-[var(--lc-border-strong)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] disabled:bg-[var(--lc-surface-alt)] disabled:text-[var(--lc-text-subtle)] disabled:border-[var(--lc-border)] disabled:cursor-not-allowed text-[10px] sm:text-xs font-semibold text-[var(--lc-accent-text)] transition-colors whitespace-nowrap"
+                      >
+                        <ImageIcon className="w-3 h-3 shrink-0" />
+                        <span>Images ({imgCount})</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => {
+                          if (!brand) return;
+                          setViewerState({ brandId: brand.id, brandName: brand.name, mode: 'video' });
+                        }}
+                        aria-label={`View ${brand?.name ?? 'brand'} videos (${vidCount})`}
+                        className="inline-flex items-center justify-center gap-1 flex-1 min-w-[60px] px-1.5 py-1 rounded-md border border-[var(--lc-border-strong)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] disabled:bg-[var(--lc-surface-alt)] disabled:text-[var(--lc-text-subtle)] disabled:border-[var(--lc-border)] disabled:cursor-not-allowed text-[10px] sm:text-xs font-semibold text-[var(--lc-accent-text)] transition-colors whitespace-nowrap"
+                      >
+                        <Film className="w-3 h-3 shrink-0" />
+                        <span>Videos ({vidCount})</span>
+                      </button>
+                    </div>
                   </td>
                 );
               })}
@@ -818,6 +897,19 @@ export function ExcelMultiBrandSheet({
           Compare
         </button>
       </div>
+
+      {viewerState && (
+        <BrandMediaViewerModal
+          brandName={viewerState.brandName}
+          mode={viewerState.mode}
+          items={
+            viewerState.mode === 'image'
+              ? brandMediaByBrandId.get(viewerState.brandId)?.images ?? []
+              : brandMediaByBrandId.get(viewerState.brandId)?.videos ?? []
+          }
+          onClose={() => setViewerState(null)}
+        />
+      )}
     </div>
   );
 }
