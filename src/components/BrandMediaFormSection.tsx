@@ -1,0 +1,471 @@
+import {
+  Film,
+  Image as ImageIcon,
+  Info,
+  Loader2,
+  Plus,
+  RefreshCw,
+  Trash2,
+} from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import {
+  BRAND_MEDIA_MAX_IMAGE_BYTES,
+  BRAND_MEDIA_MAX_VIDEO_BYTES,
+  deriveMediaTitleFromFilename,
+  formatMediaBytes,
+  isRemoteStorageConfigured,
+  validateMediaFile,
+} from '../lib/brandMediaStorage';
+import type { BrandMediaItem, BrandMediaType } from '../types/lenschoose';
+
+export interface StagedMediaAddition {
+  tempId: string;
+  type: BrandMediaType;
+  file: File;
+  verifiedMime: string;
+  title: string;
+  previewUrl: string;
+}
+
+export interface StagedMediaReplacement {
+  mediaId: string;
+  file: File;
+  verifiedMime: string;
+  title: string;
+  previewUrl: string;
+}
+
+export interface BrandMediaDraftState {
+  additions: StagedMediaAddition[];
+  replacements: Record<string, StagedMediaReplacement>;
+  removedIds: string[];
+}
+
+export function createEmptyMediaDraft(): BrandMediaDraftState {
+  return {
+    additions: [],
+    replacements: {},
+    removedIds: [],
+  };
+}
+
+export function revokeMediaDraftPreviews(draft: BrandMediaDraftState): void {
+  for (const add of draft.additions) {
+    try {
+      URL.revokeObjectURL(add.previewUrl);
+    } catch {
+      // ignore
+    }
+  }
+  for (const rep of Object.values(draft.replacements)) {
+    try {
+      URL.revokeObjectURL(rep.previewUrl);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+interface BrandMediaFormSectionProps {
+  existingItems: BrandMediaItem[];
+  draft: BrandMediaDraftState;
+  onChangeDraft: React.Dispatch<React.SetStateAction<BrandMediaDraftState>>;
+  uploadProgress: number | null;
+  uploadStatusText: string | null;
+  disabled?: boolean;
+}
+
+export function BrandMediaFormSection({
+  existingItems,
+  draft,
+  onChangeDraft,
+  uploadProgress,
+  uploadStatusText,
+  disabled = false,
+}: BrandMediaFormSectionProps) {
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [replacingMediaId, setReplacingMediaId] = useState<string | null>(null);
+
+  const imageAddInputRef = useRef<HTMLInputElement | null>(null);
+  const videoAddInputRef = useRef<HTMLInputElement | null>(null);
+  const replaceInputRef = useRef<HTMLInputElement | null>(null);
+
+  const remoteConfigured = isRemoteStorageConfigured();
+
+  useEffect(() => {
+    if (!successMsg) return;
+    const t = window.setTimeout(() => setSuccessMsg(null), 3000);
+    return () => window.clearTimeout(t);
+  }, [successMsg]);
+
+  const activeExisting = existingItems.filter((item) => !draft.removedIds.includes(item.id));
+  const existingImages = activeExisting.filter((i) => i.type === 'image');
+  const existingVideos = activeExisting.filter((i) => i.type === 'video');
+  const addedImages = draft.additions.filter((i) => i.type === 'image');
+  const addedVideos = draft.additions.filter((i) => i.type === 'video');
+
+  const handleAddFiles = async (type: BrandMediaType, files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setErrorMsg(null);
+    const validAdditions: StagedMediaAddition[] = [];
+    const errors: string[] = [];
+
+    for (const file of Array.from(files)) {
+      const check = await validateMediaFile(file, type);
+      if (!check.valid) {
+        errors.push(check.error);
+        continue;
+      }
+      const tempId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      const previewUrl = URL.createObjectURL(file);
+      validAdditions.push({
+        tempId,
+        type,
+        file,
+        verifiedMime: check.verifiedMime,
+        title: deriveMediaTitleFromFilename(
+          file.name,
+          type === 'image' ? 'Brand Image' : 'Brand Video',
+        ),
+        previewUrl,
+      });
+    }
+
+    if (errors.length > 0) {
+      setErrorMsg(errors.join(' '));
+    }
+    if (validAdditions.length > 0) {
+      onChangeDraft((prev) => ({
+        ...prev,
+        additions: [...prev.additions, ...validAdditions],
+      }));
+      setSuccessMsg(
+        `Staged ${validAdditions.length} ${type}${validAdditions.length > 1 ? 's' : ''}. Click Save to apply.`,
+      );
+    }
+  };
+
+  const handleReplaceTrigger = (mediaId: string) => {
+    setReplacingMediaId(mediaId);
+    setErrorMsg(null);
+    const target = existingItems.find((i) => i.id === mediaId);
+    if (!replaceInputRef.current || !target) return;
+    replaceInputRef.current.accept =
+      target.type === 'image'
+        ? 'image/webp,image/jpeg,image/png'
+        : 'video/mp4,video/webm,video/quicktime';
+    replaceInputRef.current.value = '';
+    replaceInputRef.current.click();
+  };
+
+  const handleReplaceFile = async (files: FileList | null) => {
+    const mediaId = replacingMediaId;
+    setReplacingMediaId(null);
+    if (!mediaId || !files || files.length === 0) return;
+
+    const target = existingItems.find((i) => i.id === mediaId);
+    if (!target) return;
+
+    const file = files[0];
+    const check = await validateMediaFile(file, target.type);
+    if (!check.valid) {
+      setErrorMsg(check.error);
+      return;
+    }
+
+    const previewUrl = URL.createObjectURL(file);
+    onChangeDraft((prev) => {
+      const oldRep = prev.replacements[mediaId];
+      if (oldRep) {
+        try {
+          URL.revokeObjectURL(oldRep.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        ...prev,
+        replacements: {
+          ...prev.replacements,
+          [mediaId]: {
+            mediaId,
+            file,
+            verifiedMime: check.verifiedMime,
+            title: deriveMediaTitleFromFilename(file.name, target.title),
+            previewUrl,
+          },
+        },
+      };
+    });
+    setSuccessMsg(`Replacement staged for "${target.title}". Click Save to apply.`);
+  };
+
+  const handleRemoveExisting = (mediaId: string) => {
+    onChangeDraft((prev) => {
+      const nextReplacements = { ...prev.replacements };
+      if (nextReplacements[mediaId]) {
+        try {
+          URL.revokeObjectURL(nextReplacements[mediaId].previewUrl);
+        } catch {
+          // ignore
+        }
+        delete nextReplacements[mediaId];
+      }
+      return {
+        ...prev,
+        replacements: nextReplacements,
+        removedIds: prev.removedIds.includes(mediaId)
+          ? prev.removedIds
+          : [...prev.removedIds, mediaId],
+      };
+    });
+  };
+
+  const handleRemoveAddition = (tempId: string) => {
+    onChangeDraft((prev) => {
+      const target = prev.additions.find((a) => a.tempId === tempId);
+      if (target) {
+        try {
+          URL.revokeObjectURL(target.previewUrl);
+        } catch {
+          // ignore
+        }
+      }
+      return {
+        ...prev,
+        additions: prev.additions.filter((a) => a.tempId !== tempId),
+      };
+    });
+  };
+
+  const renderMediaRow = (item: BrandMediaItem) => {
+    const replacement = draft.replacements[item.id];
+    const isVideo = item.type === 'video';
+    return (
+      <div
+        key={item.id}
+        className="flex items-center justify-between gap-2 p-2 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface-alt)]"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="w-8 h-8 rounded bg-[var(--lc-header)] flex items-center justify-center shrink-0">
+            {isVideo ? (
+              <Film className="w-4 h-4 text-[var(--lc-accent-text)]" />
+            ) : (
+              <ImageIcon className="w-4 h-4 text-[var(--lc-accent-text)]" />
+            )}
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-[var(--lc-text)] truncate">
+              {replacement ? replacement.title : item.title}
+            </div>
+            <div className="text-[10px] text-[var(--lc-text-subtle)] truncate">
+              {replacement
+                ? `Replacement staged · ${formatMediaBytes(replacement.file.size)}`
+                : `${formatMediaBytes(item.sizeBytes)}${
+                    item.storageProvider === 'local-test' ? ' · Local test' : ''
+                  }`}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => handleReplaceTrigger(item.id)}
+            title="Replace media"
+            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-[var(--lc-text)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded disabled:opacity-50"
+          >
+            <RefreshCw className="w-3 h-3" />
+            <span className="hidden sm:inline">Replace</span>
+          </button>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => handleRemoveExisting(item.id)}
+            title="Remove media"
+            aria-label={`Remove ${item.title}`}
+            className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded disabled:opacity-50"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderAdditionRow = (add: StagedMediaAddition) => {
+    const isVideo = add.type === 'video';
+    return (
+      <div
+        key={add.tempId}
+        className="flex items-center justify-between gap-2 p-2 rounded-lg border border-dashed border-[var(--lc-accent)] bg-[var(--lc-soft-bg)]"
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          {!isVideo ? (
+            <img
+              src={add.previewUrl}
+              alt={add.title}
+              className="w-8 h-8 rounded object-cover shrink-0 bg-[var(--lc-header)]"
+            />
+          ) : (
+            <div className="w-8 h-8 rounded bg-[var(--lc-header)] flex items-center justify-center shrink-0">
+              <Film className="w-4 h-4 text-[var(--lc-accent-text)]" />
+            </div>
+          )}
+          <div className="min-w-0">
+            <div className="text-xs font-medium text-[var(--lc-text)] truncate">
+              {add.title}
+            </div>
+            <div className="text-[10px] text-[var(--lc-accent-text)] truncate">
+              Pending upload · {formatMediaBytes(add.file.size)}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => handleRemoveAddition(add.tempId)}
+          aria-label={`Remove staged ${add.title}`}
+          className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded shrink-0 disabled:opacity-50"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+        </button>
+      </div>
+    );
+  };
+
+  return (
+    <div className="space-y-3 pt-2 border-t border-[var(--lc-border)]">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-bold uppercase tracking-wide text-[var(--lc-text)]">
+          Brand Media
+        </span>
+        <span className="text-[10px] text-[var(--lc-text-subtle)]">
+          Images ≤ {formatMediaBytes(BRAND_MEDIA_MAX_IMAGE_BYTES)} · Videos ≤{' '}
+          {formatMediaBytes(BRAND_MEDIA_MAX_VIDEO_BYTES)}
+        </span>
+      </div>
+
+      {!remoteConfigured && (
+        <div className="flex items-start gap-2 p-2.5 rounded-lg bg-[var(--lc-warn-bg)] border border-[var(--lc-warn-border)] text-[11px] text-[var(--lc-warn-text)]">
+          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+          <span>
+            Local test storage mode: media files stay in this device&apos;s browser/app storage (no billing enabled and no Base64 videos written to Firestore). Configure remote storage (Cloudflare R2 or Firebase Storage) after approval for cross-device staff playback.
+          </span>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="p-2.5 rounded-lg bg-[var(--lc-danger-bg)] border border-[var(--lc-danger-border)] text-[11px] text-[var(--lc-danger-text)]">
+          {errorMsg}
+        </div>
+      )}
+
+      {successMsg && (
+        <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-700 dark:text-emerald-300">
+          {successMsg}
+        </div>
+      )}
+
+      {uploadProgress !== null && (
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[11px] text-[var(--lc-text-muted)]">
+            <span className="inline-flex items-center gap-1.5">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--lc-accent-text)]" />
+              {uploadStatusText || 'Uploading media...'}
+            </span>
+            <span className="font-mono-tabular font-semibold">{Math.round(uploadProgress)}%</span>
+          </div>
+          <div className="h-1.5 w-full rounded-full bg-[var(--lc-header)] overflow-hidden">
+            <div
+              className="h-full bg-[var(--lc-accent)] transition-all duration-150"
+              style={{ width: `${Math.min(100, Math.max(0, uploadProgress))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      <input
+        ref={imageAddInputRef}
+        type="file"
+        accept="image/webp,image/jpeg,image/png"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          void handleAddFiles('image', e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={videoAddInputRef}
+        type="file"
+        accept="video/mp4,video/webm,video/quicktime"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          void handleAddFiles('video', e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={replaceInputRef}
+        type="file"
+        className="hidden"
+        onChange={(e) => {
+          void handleReplaceFile(e.target.files);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Images Subsection */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[var(--lc-text-muted)]">
+            Images ({existingImages.length + addedImages.length})
+          </span>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => imageAddInputRef.current?.click()}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] border border-[var(--lc-border-strong)] rounded-lg disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Images
+          </button>
+        </div>
+        {(existingImages.length > 0 || addedImages.length > 0) && (
+          <div className="space-y-1.5">
+            {existingImages.map(renderMediaRow)}
+            {addedImages.map(renderAdditionRow)}
+          </div>
+        )}
+      </div>
+
+      {/* Videos Subsection */}
+      <div className="space-y-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold text-[var(--lc-text-muted)]">
+            Videos ({existingVideos.length + addedVideos.length})
+          </span>
+          <button
+            type="button"
+            disabled={disabled}
+            onClick={() => videoAddInputRef.current?.click()}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] border border-[var(--lc-border-strong)] rounded-lg disabled:opacity-50"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add Videos
+          </button>
+        </div>
+        {(existingVideos.length > 0 || addedVideos.length > 0) && (
+          <div className="space-y-1.5">
+            {existingVideos.map(renderMediaRow)}
+            {addedVideos.map(renderAdditionRow)}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
