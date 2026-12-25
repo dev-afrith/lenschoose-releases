@@ -317,6 +317,47 @@ async function enforceHourlyUploadLimit(uid: string): Promise<boolean> {
   }
 }
 
+async function signStreamToken(
+  env: Env,
+  mediaId: string,
+  uid: string,
+  exp: number,
+): Promise<string> {
+  const secretSource = env.B2_APPLICATION_KEY?.trim();
+  if (!secretSource) throw new Error('Signing secret unavailable.');
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(`lenschoose-stream-v1:${secretSource}`),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = new Uint8Array(
+    await crypto.subtle.sign('HMAC', key, enc.encode(`${mediaId}|${uid}|${exp}`)),
+  );
+  return uint8ArrayToBase64Url(sig);
+}
+
+async function verifyStreamToken(
+  env: Env,
+  mediaId: string,
+  uid: string,
+  exp: number,
+  providedSig: string,
+): Promise<boolean> {
+  if (!Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  const expected = await signStreamToken(env, mediaId, uid, exp);
+  if (expected.length !== providedSig.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ providedSig.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
 function getBearerToken(request: Request): string | null {
   const header = request.headers.get('Authorization') || '';
   if (!header.startsWith('Bearer ')) return null;
@@ -347,6 +388,89 @@ export default {
           200,
           origin,
         );
+      }
+
+      // GET /media/stream/:mediaId (CORS-free proxied streaming; accepts Bearer token OR short-lived HMAC query token)
+      // Handled BEFORE strict Bearer check because HTML5 <video>/<img> tags cannot attach Authorization headers.
+      if (url.pathname.startsWith('/media/stream/') && request.method === 'GET') {
+        const mediaId = sanitizeId(url.pathname.slice('/media/stream/'.length));
+        if (!mediaId) {
+          return jsonResponse({ error: 'Invalid mediaId.' }, 400, origin);
+        }
+
+        const bearer = getBearerToken(request);
+        let streamUid: string | null = null;
+
+        if (bearer) {
+          try {
+            const verified = await verifyFirebaseIdToken(bearer, env.FIREBASE_PROJECT_ID);
+            streamUid = verified.uid;
+          } catch {
+            return jsonResponse({ error: 'Invalid or expired authentication token.' }, 401, origin);
+          }
+        } else {
+          const qUid = sanitizeId(url.searchParams.get('uid'));
+          const qExp = Number(url.searchParams.get('exp') || '0');
+          const qSig = url.searchParams.get('sig') || '';
+          if (!qUid || !qSig || !qExp) {
+            return jsonResponse({ error: 'Missing stream authorization.' }, 401, origin);
+          }
+          const validSig = await verifyStreamToken(env, mediaId, qUid, qExp, qSig);
+          if (!validSig) {
+            return jsonResponse({ error: 'Invalid or expired stream token.' }, 401, origin);
+          }
+          streamUid = qUid;
+        }
+
+        const oauthForStream = await getGoogleOAuthToken(env);
+        const access = await checkApprovedStaff(env, oauthForStream, streamUid);
+        if (!access.isApproved) {
+          return jsonResponse({ error: 'Approved staff access required.' }, 403, origin);
+        }
+
+        const mediaDoc = await getFirestoreDoc(env, oauthForStream, `brandMedia/${mediaId}`);
+        if (!mediaDoc) {
+          return jsonResponse({ error: 'Media record not found.' }, 404, origin);
+        }
+
+        const isActive = mediaDoc.fields?.isActive?.booleanValue === true;
+        if (!isActive && !access.isAdmin) {
+          return jsonResponse({ error: 'Media is not active.' }, 403, origin);
+        }
+
+        const storagePath = mediaDoc.fields?.storagePath?.stringValue || '';
+        if (!storagePath.startsWith('brand-media/') || storagePath.includes('..')) {
+          return jsonResponse({ error: 'Invalid storagePath.' }, 400, origin);
+        }
+
+        const session = await authorizeB2(env);
+        const signed = await getSignedB2DownloadUrl({
+          session,
+          storagePath,
+          validDurationSeconds: 120,
+        });
+
+        const upstreamHeaders: Record<string, string> = {};
+        const rangeHeader = request.headers.get('Range');
+        if (rangeHeader) {
+          upstreamHeaders.Range = rangeHeader;
+        }
+
+        const upstreamRes = await fetch(signed.url, { headers: upstreamHeaders });
+        const outHeaders = new Headers(corsHeaders(origin));
+        for (const h of ['Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag']) {
+          const val = upstreamRes.headers.get(h);
+          if (val) outHeaders.set(h, val);
+        }
+        if (!outHeaders.has('Accept-Ranges')) {
+          outHeaders.set('Accept-Ranges', 'bytes');
+        }
+        outHeaders.set('Cache-Control', 'private, no-store');
+
+        return new Response(upstreamRes.body, {
+          status: upstreamRes.status,
+          headers: outHeaders,
+        });
       }
 
       const idToken = getBearerToken(request);
@@ -461,80 +585,21 @@ export default {
           return jsonResponse({ error: 'Invalid storagePath.' }, 400, origin);
         }
 
-        const ttl = Number(env.SIGNED_URL_TTL_SECONDS) || 300;
-        const session = await authorizeB2(env);
-        const signed = await getSignedB2DownloadUrl({
-          session,
-          storagePath,
-          validDurationSeconds: ttl,
-        });
+        const ttl = Math.max(60, Math.min(3600, Number(env.SIGNED_URL_TTL_SECONDS) || 300));
+        const expSec = Math.floor(Date.now() / 1000) + ttl;
+        const sig = await signStreamToken(env, mediaId, caller.uid, expSec);
+        const streamUrl = `${url.origin}/media/stream/${encodeURIComponent(mediaId)}?uid=${encodeURIComponent(caller.uid)}&exp=${expSec}&sig=${encodeURIComponent(sig)}`;
 
         return jsonResponse(
           {
-            url: signed.url,
-            expiresAtMs: signed.expiresAtMs,
+            url: streamUrl,
+            expiresAtMs: expSec * 1000,
             supportsRange: true,
+            proxied: true,
           },
           200,
           origin,
         );
-      }
-
-      // GET /media/stream/:mediaId (Proxied streaming with HTTP Range passthrough for zero B2 egress)
-      if (url.pathname.startsWith('/media/stream/') && request.method === 'GET') {
-        const mediaId = sanitizeId(url.pathname.slice('/media/stream/'.length));
-        if (!mediaId) {
-          return jsonResponse({ error: 'Invalid mediaId.' }, 400, origin);
-        }
-
-        const access = await checkApprovedStaff(env, oauthToken, caller.uid);
-        if (!access.isApproved) {
-          return jsonResponse({ error: 'Approved staff access required.' }, 403, origin);
-        }
-
-        const mediaDoc = await getFirestoreDoc(env, oauthToken, `brandMedia/${mediaId}`);
-        if (!mediaDoc) {
-          return jsonResponse({ error: 'Media record not found.' }, 404, origin);
-        }
-
-        const isActive = mediaDoc.fields?.isActive?.booleanValue === true;
-        if (!isActive && !access.isAdmin) {
-          return jsonResponse({ error: 'Media is not active.' }, 403, origin);
-        }
-
-        const storagePath = mediaDoc.fields?.storagePath?.stringValue || '';
-        if (!storagePath.startsWith('brand-media/') || storagePath.includes('..')) {
-          return jsonResponse({ error: 'Invalid storagePath.' }, 400, origin);
-        }
-
-        const session = await authorizeB2(env);
-        const signed = await getSignedB2DownloadUrl({
-          session,
-          storagePath,
-          validDurationSeconds: 120,
-        });
-
-        const upstreamHeaders: Record<string, string> = {};
-        const rangeHeader = request.headers.get('Range');
-        if (rangeHeader) {
-          upstreamHeaders.Range = rangeHeader;
-        }
-
-        const upstreamRes = await fetch(signed.url, { headers: upstreamHeaders });
-        const outHeaders = new Headers(corsHeaders(origin));
-        for (const h of ['Content-Type', 'Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag']) {
-          const val = upstreamRes.headers.get(h);
-          if (val) outHeaders.set(h, val);
-        }
-        if (!outHeaders.has('Accept-Ranges')) {
-          outHeaders.set('Accept-Ranges', 'bytes');
-        }
-        outHeaders.set('Cache-Control', 'private, max-age=120');
-
-        return new Response(upstreamRes.body, {
-          status: upstreamRes.status,
-          headers: outHeaders,
-        });
       }
 
       // DELETE /media/:mediaId (Admin only)
