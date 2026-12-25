@@ -79,9 +79,12 @@ export function BrandMediaViewerModal({
   const [videoEnded, setVideoEnded] = useState(false);
   const renewalCountRef = useRef(0);
   const renewingRef = useRef(false);
-  const pendingRestoreRef = useRef<{ time: number; shouldPlay: boolean; muted: boolean } | null>(
-    null,
-  );
+  const pendingRestoreRef = useRef<{
+    time: number;
+    shouldPlay: boolean;
+    muted: boolean;
+    volume: number;
+  } | null>(null);
   const expiresAtMsRef = useRef<number | null>(null);
 
   const selectedItem = items.find((i) => i.id === selectedId) ?? items[0] ?? null;
@@ -329,6 +332,7 @@ export function BrandMediaViewerModal({
         time: vid && Number.isFinite(vid.currentTime) ? vid.currentTime : currentTime,
         shouldPlay: vid ? !vid.paused && !vid.ended : isPlaying,
         muted: vid ? vid.muted : isMuted,
+        volume: vid && Number.isFinite(vid.volume) ? vid.volume : 1,
       };
 
       try {
@@ -599,6 +603,7 @@ export function BrandMediaViewerModal({
                 if (pendingRestoreRef.current) {
                   const snap = pendingRestoreRef.current;
                   pendingRestoreRef.current = null;
+                  el.volume = Math.max(0, Math.min(1, snap.volume));
                   el.muted = snap.muted;
                   if (snap.time > 0 && Number.isFinite(el.duration)) {
                     el.currentTime = Math.min(snap.time, el.duration);
