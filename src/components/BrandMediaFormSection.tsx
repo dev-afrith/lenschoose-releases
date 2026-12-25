@@ -352,7 +352,7 @@ export function BrandMediaFormSection({
         <div className="flex items-start gap-2 p-2.5 rounded-lg bg-[var(--lc-warn-bg)] border border-[var(--lc-warn-border)] text-[11px] text-[var(--lc-warn-text)]">
           <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
           <span>
-            Local test storage mode: media files stay in this device&apos;s browser/app storage (no billing enabled and no Base64 videos written to Firestore). Configure remote storage (Cloudflare R2 or Firebase Storage) after approval for cross-device staff playback.
+            Local test storage mode: media files stay in this device&apos;s browser/app storage (no billing enabled and no Base64 videos written to Firestore). Configure the Backblaze B2 Media Worker endpoint for cross-device staff playback.
           </span>
         </div>
       )}

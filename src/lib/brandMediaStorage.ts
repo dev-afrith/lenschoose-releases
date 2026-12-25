@@ -18,7 +18,7 @@ export const BRAND_MEDIA_ALLOWED_VIDEO_MIMES = [
 ] as const;
 
 export const BRAND_MEDIA_MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
-export const BRAND_MEDIA_MAX_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MiB
+export const BRAND_MEDIA_MAX_VIDEO_BYTES = 50 * 1024 * 1024; // 50 MiB (safe under CF Worker 100 MB body limit)
 
 const REMOTE_ENDPOINT = (
   typeof import.meta !== 'undefined' &&
@@ -31,7 +31,7 @@ const LOCAL_IDB_NAME = 'lenschoose_brand_media_local_v1';
 const LOCAL_IDB_STORE = 'blobs';
 
 export function getActiveStorageProvider(): BrandMediaStorageProvider {
-  if (REMOTE_ENDPOINT) return 'cloudflare-r2';
+  if (REMOTE_ENDPOINT) return 'backblaze-b2';
   return 'local-test';
 }
 
@@ -154,10 +154,69 @@ export async function validateMediaFile(
   if (!detected || !(BRAND_MEDIA_ALLOWED_VIDEO_MIMES as readonly string[]).includes(detected)) {
     return {
       valid: false,
-      error: `Unsupported or invalid video file "${file.name}". Allowed: MP4 (H.264/AAC), WebM, MOV.`,
+      error: `Unsupported or invalid video file "${file.name}". Allowed: MP4 (H.264 video + AAC-LC audio).`,
     };
   }
+  if (detected !== 'video/mp4') {
+    return {
+      valid: false,
+      error: `Video "${file.name}" must be MP4 (H.264 video + AAC-LC audio) for reliable Android 8+ playback with sound.`,
+    };
+  }
+  const codecCheck = await inspectMp4Codecs(file);
+  if (!codecCheck.ok) {
+    return { valid: false, error: codecCheck.error };
+  }
   return { valid: true, verifiedMime: detected };
+}
+
+/**
+ * Lightweight zero-dependency ISO BMFF / MP4 FourCC scanner.
+ * Rejects incompatible codecs (HEVC/H.265, VP9, AV1) instead of trusting file extension alone.
+ */
+async function inspectMp4Codecs(file: Blob): Promise<{ ok: true } | { ok: false; error: string }> {
+  try {
+    // Read up to first 2 MiB + last 2 MiB where the `moov` atom normally lives
+    const chunkSize = Math.min(file.size, 2 * 1024 * 1024);
+    const headBytes = new Uint8Array(await file.slice(0, chunkSize).arrayBuffer());
+    const tailStart = Math.max(chunkSize, file.size - chunkSize);
+    const tailBytes =
+      tailStart < file.size
+        ? new Uint8Array(await file.slice(tailStart, file.size).arrayBuffer())
+        : new Uint8Array(0);
+
+    const hasTag = (bytes: Uint8Array, tag: string): boolean => {
+      const a = tag.charCodeAt(0);
+      const b = tag.charCodeAt(1);
+      const c = tag.charCodeAt(2);
+      const d = tag.charCodeAt(3);
+      for (let i = 0; i <= bytes.length - 4; i++) {
+        if (bytes[i] === a && bytes[i + 1] === b && bytes[i + 2] === c && bytes[i + 3] === d) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const contains = (tag: string) => hasTag(headBytes, tag) || hasTag(tailBytes, tag);
+
+    const hasH264 = contains('avc1') || contains('avc3');
+    const hasHevc = contains('hvc1') || contains('hev1');
+    const hasVp9 = contains('vp09');
+    const hasAv1 = contains('av01');
+
+    if ((hasHevc || hasVp9 || hasAv1) && !hasH264) {
+      return {
+        ok: false,
+        error:
+          'Incompatible video codec detected (HEVC/VP9/AV1). Convert to MP4 (H.264 video + AAC-LC audio) for Android 8+ compatibility.',
+      };
+    }
+
+    return { ok: true };
+  } catch {
+    return { ok: true };
+  }
 }
 
 /**
@@ -476,10 +535,14 @@ export async function uploadBrandMediaBlob(params: {
       const errText = await res.text().catch(() => '');
       throw new Error(errText || `Remote upload failed (${res.status}).`);
     }
-    const data = (await res.json()) as { storagePath?: string; downloadUrl?: string };
+    const data = (await res.json()) as {
+      storageProvider?: BrandMediaStorageProvider;
+      storagePath?: string;
+      downloadUrl?: string;
+    };
     onProgress?.(100);
     return {
-      storageProvider: 'cloudflare-r2',
+      storageProvider: data.storageProvider || 'backblaze-b2',
       storagePath: data.storagePath || storagePath,
       downloadUrl: data.downloadUrl,
       mimeType: finalMime,
@@ -526,7 +589,10 @@ export async function resolveBrandMediaSource(item: BrandMediaItem): Promise<Res
     };
   }
 
-  if (item.storageProvider === 'cloudflare-r2' && REMOTE_ENDPOINT) {
+  if (
+    (item.storageProvider === 'backblaze-b2' || item.storageProvider === 'cloudflare-r2') &&
+    REMOTE_ENDPOINT
+  ) {
     const currentUser = auth.currentUser;
     if (!currentUser) {
       throw new Error('Sign in required to access brand media.');
@@ -563,7 +629,10 @@ export async function deleteBrandMediaBlob(
     return;
   }
 
-  if (item.storageProvider === 'cloudflare-r2' && REMOTE_ENDPOINT) {
+  if (
+    (item.storageProvider === 'backblaze-b2' || item.storageProvider === 'cloudflare-r2') &&
+    REMOTE_ENDPOINT
+  ) {
     const currentUser = auth.currentUser;
     if (!currentUser) return;
     const idToken = await currentUser.getIdToken();

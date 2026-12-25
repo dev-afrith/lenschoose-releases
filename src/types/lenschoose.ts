@@ -527,6 +527,7 @@ export function formatCurrency(amount: number): string {
 export type BrandMediaType = 'image' | 'video';
 
 export type BrandMediaStorageProvider =
+  | 'backblaze-b2'
   | 'firebase-storage'
   | 'cloudflare-r2'
   | 'external-url'
