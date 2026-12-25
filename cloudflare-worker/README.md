@@ -14,7 +14,7 @@ Zero-cost Cloudflare Worker (Spark-compatible) for sending FCM HTTP v1 push noti
 
 2. **Deploy Worker to Cloudflare (Free Tier)**:
    ```powershell
-   cd d:\Afrith\Projects\cloudflare-worker
+   cd d:\Afrith\Projects\LensChoose\cloudflare-worker
    npx wrangler login
    npx wrangler secret put FIREBASE_CLIENT_EMAIL
    npx wrangler secret put FIREBASE_PRIVATE_KEY
