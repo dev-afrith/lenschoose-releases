@@ -189,6 +189,40 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidBrandMedia(data) {
+      return data.keys().hasAll([
+          'brandId', 'type', 'title', 'mimeType', 'sizeBytes',
+          'storageProvider', 'storagePath', 'sortOrder', 'isActive',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'brandId', 'type', 'title', 'mimeType', 'sizeBytes',
+          'width', 'height', 'durationSeconds',
+          'storageProvider', 'storagePath', 'downloadUrl', 'thumbnailUrl',
+          'sortOrder', 'isActive', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.brandId)
+        && data.type in ['image', 'video']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && (
+          (data.type == 'image' && data.mimeType in ['image/webp', 'image/jpeg', 'image/png'] && data.sizeBytes >= 1 && data.sizeBytes <= 10485760)
+          || (data.type == 'video' && data.mimeType in ['video/mp4', 'video/webm', 'video/quicktime'] && data.sizeBytes >= 1 && data.sizeBytes <= 104857600)
+        )
+        && (data.sizeBytes is int || data.sizeBytes is float)
+        && (!data.keys().hasAll(['width']) || ((data.width is int || data.width is float) && data.width >= 1 && data.width <= 16384))
+        && (!data.keys().hasAll(['height']) || ((data.height is int || data.height is float) && data.height >= 1 && data.height <= 16384))
+        && (!data.keys().hasAll(['durationSeconds']) || ((data.durationSeconds is int || data.durationSeconds is float) && data.durationSeconds >= 0 && data.durationSeconds <= 7200))
+        && data.storageProvider in ['firebase-storage', 'cloudflare-r2', 'external-url', 'local-test']
+        && data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 500
+        && (!data.keys().hasAll(['downloadUrl']) || (data.downloadUrl is string && data.downloadUrl.size() <= 2000 && data.downloadUrl.matches('^https://.*')))
+        && (!data.keys().hasAll(['thumbnailUrl']) || (data.thumbnailUrl is string && data.thumbnailUrl.size() <= 2000 && data.thumbnailUrl.matches('^https://.*')))
+        && (data.sortOrder is int || data.sortOrder is float) && data.sortOrder >= 0 && data.sortOrder <= 10000
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -305,6 +339,28 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseCost', 'description', 'isActive', 'priorityOrder', 'updatedAt']);
 
       allow delete: if isValidId(brandId) && isAdmin();
+    }
+
+    match /brandMedia/{mediaId} {
+      allow get: if isValidId(mediaId) && isApprovedStaff() && (resource.data.isActive == true || isAdmin());
+      allow list: if isAdmin() || (isApprovedStaff() && resource.data.isActive == true);
+
+      allow create: if isValidId(mediaId)
+        && isAdmin()
+        && isValidBrandMedia(incoming())
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(mediaId)
+        && isAdmin()
+        && isValidBrandMedia(incoming())
+        && incoming().brandId == existing().brandId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(mediaId) && isAdmin();
     }
 
     match /benefitImages/{benefitId} {

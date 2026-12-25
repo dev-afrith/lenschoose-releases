@@ -524,6 +524,42 @@ export function formatCurrency(amount: number): string {
   })}`;
 }
 
+export type BrandMediaType = 'image' | 'video';
+
+export type BrandMediaStorageProvider =
+  | 'firebase-storage'
+  | 'cloudflare-r2'
+  | 'external-url'
+  | 'local-test';
+
+export interface BrandMediaItem {
+  id: string;
+  brandId: string;
+  type: BrandMediaType;
+  title: string;
+  mimeType: string;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+  durationSeconds?: number;
+  storageProvider: BrandMediaStorageProvider;
+  storagePath: string;
+  downloadUrl?: string;
+  thumbnailUrl?: string;
+  sortOrder: number;
+  isActive: boolean;
+  createdBy: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export function sortBrandMedia(list: BrandMediaItem[]): BrandMediaItem[] {
+  return [...list].sort((a, b) => {
+    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+    return a.title.localeCompare(b.title) || a.id.localeCompare(b.id);
+  });
+}
+
 export function createEmptyBrandColumn(columnId: string, brandId = ''): BrandColumnState {
   return {
     columnId,

@@ -900,7 +900,208 @@ async function run() {
       );
     });
 
-    assert.equal(passed, 21);
+    await check('brandMedia: admin can create, update, and delete valid image/video metadata', async () => {
+      const bootAdminDb = testEnv.authenticatedContext('boot_admin_1', {
+        email: BOOTSTRAP_EMAIL,
+        email_verified: true,
+      }).firestore();
+
+      // Create valid image metadata
+      await assertSucceeds(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_img_1'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Essilor ARC Coating Diagram',
+          mimeType: 'image/webp',
+          sizeBytes: 245760,
+          width: 1200,
+          height: 800,
+          storageProvider: 'local-test',
+          storagePath: 'brand-media/brand_active/images/media_img_1.webp',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Create valid video metadata
+      await assertSucceeds(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_vid_1'), {
+          brandId: 'brand_active',
+          type: 'video',
+          title: 'Essilor Demo Video',
+          mimeType: 'video/mp4',
+          sizeBytes: 5242880,
+          width: 1280,
+          height: 720,
+          durationSeconds: 32.5,
+          storageProvider: 'cloudflare-r2',
+          storagePath: 'brand-media/brand_active/videos/media_vid_1.mp4',
+          downloadUrl: 'https://media.lenschoose.example/brand-media/media_vid_1.mp4',
+          sortOrder: 2,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Update title/storagePath on same brandId succeeds
+      await assertSucceeds(
+        updateDoc(doc(bootAdminDb, 'brandMedia', 'media_img_1'), {
+          title: 'Essilor ARC Coating v2',
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Cannot reassign brandId on update
+      await assertFails(
+        updateDoc(doc(bootAdminDb, 'brandMedia', 'media_img_1'), {
+          brandId: 'brand_inactive',
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Reject inactive media visible only to admin
+      await assertSucceeds(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_hidden_1'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Hidden Draft Image',
+          mimeType: 'image/png',
+          sizeBytes: 12000,
+          storageProvider: 'local-test',
+          storagePath: 'brand-media/brand_active/images/media_hidden_1.png',
+          sortOrder: 3,
+          isActive: false,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+    });
+
+    await check('brandMedia: approved staff can read active media only and cannot write; pending/revoked/unauth denied', async () => {
+      const approvedStaffDb = testEnv.authenticatedContext('approved_staff_1', {
+        email: 'approved@clinic.com',
+        email_verified: true,
+      }).firestore();
+      const pendingDb = testEnv.authenticatedContext('pending_user_1', {
+        email: 'pending@clinic.com',
+        email_verified: true,
+      }).firestore();
+      const revokedDb = testEnv.authenticatedContext('revoked_user_1', {
+        email: 'revoked@clinic.com',
+        email_verified: true,
+      }).firestore();
+      const unauthDb = testEnv.unauthenticatedContext().firestore();
+
+      // Approved staff can read active media & list active media
+      await assertSucceeds(getDoc(doc(approvedStaffDb, 'brandMedia', 'media_img_1')));
+      await assertSucceeds(
+        getDocs(query(collection(approvedStaffDb, 'brandMedia'), where('isActive', '==', true))),
+      );
+
+      // Approved staff CANNOT read inactive media or write/delete
+      await assertFails(getDoc(doc(approvedStaffDb, 'brandMedia', 'media_hidden_1')));
+      await assertFails(
+        setDoc(doc(approvedStaffDb, 'brandMedia', 'media_staff_hack'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Unauthorized',
+          mimeType: 'image/webp',
+          sizeBytes: 1000,
+          storageProvider: 'local-test',
+          storagePath: 'brand-media/brand_active/images/hack.webp',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'approved_staff_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(approvedStaffDb, 'brandMedia', 'media_img_1'), {
+          title: 'Tampered',
+          updatedAt: serverTimestamp(),
+        }),
+      );
+      await assertFails(deleteDoc(doc(approvedStaffDb, 'brandMedia', 'media_img_1')));
+
+      // Pending, revoked, and unauthenticated users are denied
+      await assertFails(getDoc(doc(pendingDb, 'brandMedia', 'media_img_1')));
+      await assertFails(getDoc(doc(revokedDb, 'brandMedia', 'media_img_1')));
+      await assertFails(getDoc(doc(unauthDb, 'brandMedia', 'media_img_1')));
+    });
+
+    await check('brandMedia: rejects invalid MIME types, oversized payloads, non-HTTPS URLs, and cleans up', async () => {
+      const bootAdminDb = testEnv.authenticatedContext('boot_admin_1', {
+        email: BOOTSTRAP_EMAIL,
+        email_verified: true,
+      }).firestore();
+
+      // Reject executable/SVG MIME type
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_bad_mime'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Bad SVG',
+          mimeType: 'image/svg+xml',
+          sizeBytes: 500,
+          storageProvider: 'local-test',
+          storagePath: 'brand-media/brand_active/images/bad.svg',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Reject oversized image (> 10 MiB)
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_huge_img'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Too Big',
+          mimeType: 'image/webp',
+          sizeBytes: 20 * 1024 * 1024,
+          storageProvider: 'local-test',
+          storagePath: 'brand-media/brand_active/images/big.webp',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Reject non-HTTPS downloadUrl
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_http_url'), {
+          brandId: 'brand_active',
+          type: 'video',
+          title: 'Insecure Video',
+          mimeType: 'video/mp4',
+          sizeBytes: 1024,
+          storageProvider: 'external-url',
+          storagePath: 'brand-media/brand_active/videos/insecure.mp4',
+          downloadUrl: 'http://insecure.example/video.mp4',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Admin can delete media cleanly
+      await assertSucceeds(deleteDoc(doc(bootAdminDb, 'brandMedia', 'media_hidden_1')));
+    });
+
+    assert.equal(passed, 24);
     console.log(`\nALL ${passed} SECURITY RULE TEST SUITES PASSED.`);
   } finally {
     await testEnv.cleanup();

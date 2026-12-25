@@ -1,0 +1,527 @@
+import { auth } from './firebase';
+import type {
+  BrandMediaItem,
+  BrandMediaStorageProvider,
+  BrandMediaType,
+} from '../types/lenschoose';
+
+export const BRAND_MEDIA_ALLOWED_IMAGE_MIMES = [
+  'image/webp',
+  'image/jpeg',
+  'image/png',
+] as const;
+
+export const BRAND_MEDIA_ALLOWED_VIDEO_MIMES = [
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+] as const;
+
+export const BRAND_MEDIA_MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB
+export const BRAND_MEDIA_MAX_VIDEO_BYTES = 100 * 1024 * 1024; // 100 MiB
+
+const REMOTE_ENDPOINT = (
+  typeof import.meta !== 'undefined' &&
+  typeof import.meta.env?.VITE_BRAND_MEDIA_ENDPOINT === 'string'
+    ? import.meta.env.VITE_BRAND_MEDIA_ENDPOINT.trim().replace(/\/+$/, '')
+    : ''
+);
+
+const LOCAL_IDB_NAME = 'lenschoose_brand_media_local_v1';
+const LOCAL_IDB_STORE = 'blobs';
+
+export function getActiveStorageProvider(): BrandMediaStorageProvider {
+  if (REMOTE_ENDPOINT) return 'cloudflare-r2';
+  return 'local-test';
+}
+
+export function isRemoteStorageConfigured(): boolean {
+  return Boolean(REMOTE_ENDPOINT);
+}
+
+export function formatMediaBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function deriveMediaTitleFromFilename(filename: string, fallback: string): string {
+  const cleaned = filename
+    .replace(/\.[^.]+$/, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const title = cleaned || fallback;
+  return title.slice(0, 120);
+}
+
+/**
+ * Inspects file header magic bytes so we do not trust the client MIME type alone.
+ */
+async function detectMagicMimeType(file: Blob): Promise<string | null> {
+  try {
+    const header = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    if (header.length < 4) return null;
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      header[0] === 0x89 &&
+      header[1] === 0x50 &&
+      header[2] === 0x4e &&
+      header[3] === 0x47
+    ) {
+      return 'image/png';
+    }
+
+    // JPEG: FF D8 FF
+    if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+      return 'image/jpeg';
+    }
+
+    // WebP: RIFF....WEBP
+    if (
+      header.length >= 12 &&
+      header[0] === 0x52 &&
+      header[1] === 0x49 &&
+      header[2] === 0x46 &&
+      header[3] === 0x46 &&
+      header[8] === 0x57 &&
+      header[9] === 0x45 &&
+      header[10] === 0x42 &&
+      header[11] === 0x50
+    ) {
+      return 'image/webp';
+    }
+
+    // WebM / Matroska: 1A 45 DF A3
+    if (
+      header[0] === 0x1a &&
+      header[1] === 0x45 &&
+      header[2] === 0xdf &&
+      header[3] === 0xa3
+    ) {
+      return 'video/webm';
+    }
+
+    // ISO BMFF (MP4 / QuickTime MOV): bytes 4..7 == 'ftyp'
+    if (
+      header.length >= 12 &&
+      header[4] === 0x66 &&
+      header[5] === 0x74 &&
+      header[6] === 0x79 &&
+      header[7] === 0x70
+    ) {
+      const brand = String.fromCharCode(header[8], header[9], header[10], header[11]);
+      if (brand === 'qt  ') return 'video/quicktime';
+      return 'video/mp4';
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function validateMediaFile(
+  file: File,
+  expectedType: BrandMediaType,
+): Promise<{ valid: true; verifiedMime: string } | { valid: false; error: string }> {
+  if (!file || file.size <= 0) {
+    return { valid: false, error: 'Selected file is empty.' };
+  }
+
+  const maxBytes =
+    expectedType === 'image' ? BRAND_MEDIA_MAX_IMAGE_BYTES : BRAND_MEDIA_MAX_VIDEO_BYTES;
+  if (file.size > maxBytes) {
+    return {
+      valid: false,
+      error: `File "${file.name}" exceeds the ${formatMediaBytes(maxBytes)} limit.`,
+    };
+  }
+
+  const detected = await detectMagicMimeType(file);
+  if (expectedType === 'image') {
+    if (!detected || !(BRAND_MEDIA_ALLOWED_IMAGE_MIMES as readonly string[]).includes(detected)) {
+      return {
+        valid: false,
+        error: `Unsupported or invalid image file "${file.name}". Allowed: WebP, JPEG, PNG.`,
+      };
+    }
+    return { valid: true, verifiedMime: detected };
+  }
+
+  if (!detected || !(BRAND_MEDIA_ALLOWED_VIDEO_MIMES as readonly string[]).includes(detected)) {
+    return {
+      valid: false,
+      error: `Unsupported or invalid video file "${file.name}". Allowed: MP4 (H.264/AAC), WebM, MOV.`,
+    };
+  }
+  return { valid: true, verifiedMime: detected };
+}
+
+/**
+ * Optimizes an image to WebP (with JPEG fallback) while keeping small text &
+ * technical optical diagrams sharp. Never overcompresses images.
+ */
+export async function optimizeBrandImageFile(file: File): Promise<{
+  blob: Blob;
+  mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
+  width: number;
+  height: number;
+}> {
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode image.'));
+      el.src = objectUrl;
+    });
+
+    const maxEdge = 1600;
+    let width = img.naturalWidth || img.width;
+    let height = img.naturalHeight || img.height;
+
+    if (width > maxEdge || height > maxEdge) {
+      const ratio = Math.min(maxEdge / width, maxEdge / height);
+      width = Math.max(1, Math.round(width * ratio));
+      height = Math.max(1, Math.round(height * ratio));
+    }
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return {
+        blob: file,
+        mimeType: (file.type as 'image/webp' | 'image/jpeg' | 'image/png') || 'image/jpeg',
+        width,
+        height,
+      };
+    }
+
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, 0, 0, width, height);
+
+    const webpBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/webp', 0.88),
+    );
+    if (webpBlob && webpBlob.type === 'image/webp' && webpBlob.size > 0) {
+      // If original is already smaller WebP/PNG with sharp text, keep original
+      if ((file.type === 'image/webp' || file.type === 'image/png') && file.size <= webpBlob.size && width === img.naturalWidth) {
+        return {
+          blob: file,
+          mimeType: file.type as 'image/webp' | 'image/png',
+          width,
+          height,
+        };
+      }
+      return { blob: webpBlob, mimeType: 'image/webp', width, height };
+    }
+
+    const jpegBlob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.9),
+    );
+    if (jpegBlob && jpegBlob.size > 0) {
+      return { blob: jpegBlob, mimeType: 'image/jpeg', width, height };
+    }
+
+    return {
+      blob: file,
+      mimeType: (file.type as 'image/webp' | 'image/jpeg' | 'image/png') || 'image/jpeg',
+      width,
+      height,
+    };
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+export async function readVideoDimensions(
+  file: Blob,
+): Promise<{ width?: number; height?: number; durationSeconds?: number }> {
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise((resolve) => {
+      const video = document.createElement('video');
+      video.preload = 'metadata';
+      video.muted = true;
+      const timer = window.setTimeout(() => resolve({}), 4000);
+      video.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        resolve({
+          width: video.videoWidth || undefined,
+          height: video.videoHeight || undefined,
+          durationSeconds:
+            Number.isFinite(video.duration) && video.duration > 0
+              ? Number(video.duration.toFixed(1))
+              : undefined,
+        });
+      };
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        resolve({});
+      };
+      video.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function openLocalMediaDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(LOCAL_IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(LOCAL_IDB_STORE)) {
+        db.createObjectStore(LOCAL_IDB_STORE, { keyPath: 'path' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('Unable to open local media storage.'));
+  });
+}
+
+async function putLocalBlob(path: string, blob: Blob, mimeType: string): Promise<void> {
+  const db = await openLocalMediaDb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(LOCAL_IDB_STORE, 'readwrite');
+      tx.objectStore(LOCAL_IDB_STORE).put({ path, blob, mimeType, savedAt: Date.now() });
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error('Failed to store local media blob.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function getLocalBlob(path: string): Promise<Blob | null> {
+  const db = await openLocalMediaDb();
+  try {
+    return await new Promise<Blob | null>((resolve, reject) => {
+      const tx = db.transaction(LOCAL_IDB_STORE, 'readonly');
+      const req = tx.objectStore(LOCAL_IDB_STORE).get(path);
+      req.onsuccess = () => {
+        const rec = req.result as { blob?: Blob } | undefined;
+        resolve(rec?.blob ?? null);
+      };
+      req.onerror = () => reject(req.error ?? new Error('Failed to read local media blob.'));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function deleteLocalBlob(path: string): Promise<void> {
+  try {
+    const db = await openLocalMediaDb();
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(LOCAL_IDB_STORE, 'readwrite');
+        tx.objectStore(LOCAL_IDB_STORE).delete(path);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Failed to delete local media blob.'));
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    // Non-fatal cleanup error
+  }
+}
+
+export interface UploadBrandMediaResult {
+  storageProvider: BrandMediaStorageProvider;
+  storagePath: string;
+  downloadUrl?: string;
+  mimeType: string;
+  sizeBytes: number;
+  width?: number;
+  height?: number;
+  durationSeconds?: number;
+}
+
+function sanitizePathSegment(value: string): string {
+  return value.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'item';
+}
+
+function mimeToExt(mime: string): string {
+  switch (mime) {
+    case 'image/webp':
+      return 'webp';
+    case 'image/jpeg':
+      return 'jpg';
+    case 'image/png':
+      return 'png';
+    case 'video/mp4':
+      return 'mp4';
+    case 'video/webm':
+      return 'webm';
+    case 'video/quicktime':
+      return 'mov';
+    default:
+      return 'bin';
+  }
+}
+
+export async function uploadBrandMediaBlob(params: {
+  brandId: string;
+  mediaId: string;
+  type: BrandMediaType;
+  file: File;
+  verifiedMime: string;
+  onProgress?: (percent: number) => void;
+}): Promise<UploadBrandMediaResult> {
+  const { brandId, mediaId, type, file, verifiedMime, onProgress } = params;
+  onProgress?.(10);
+
+  let uploadBlob: Blob = file;
+  let finalMime = verifiedMime;
+  let width: number | undefined;
+  let height: number | undefined;
+  let durationSeconds: number | undefined;
+
+  if (type === 'image') {
+    const optimized = await optimizeBrandImageFile(file);
+    uploadBlob = optimized.blob;
+    finalMime = optimized.mimeType;
+    width = optimized.width;
+    height = optimized.height;
+    onProgress?.(40);
+  } else {
+    // Never strip audio or re-encode video in browser JS (preserves original audio track & keeps APK tiny).
+    const meta = await readVideoDimensions(file);
+    width = meta.width;
+    height = meta.height;
+    durationSeconds = meta.durationSeconds;
+    onProgress?.(35);
+  }
+
+  const ext = mimeToExt(finalMime);
+  const safeBrand = sanitizePathSegment(brandId);
+  const safeMedia = sanitizePathSegment(mediaId);
+  const storagePath = `brand-media/${safeBrand}/${type}s/${safeMedia}.${ext}`;
+
+  if (REMOTE_ENDPOINT) {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('Authentication required to upload brand media.');
+    }
+    const idToken = await currentUser.getIdToken();
+    const res = await fetch(`${REMOTE_ENDPOINT}/media/upload`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+        'X-Brand-Id': safeBrand,
+        'X-Media-Id': safeMedia,
+        'X-Media-Type': type,
+        'Content-Type': finalMime,
+      },
+      body: uploadBlob,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(errText || `Remote upload failed (${res.status}).`);
+    }
+    const data = (await res.json()) as { storagePath?: string; downloadUrl?: string };
+    onProgress?.(100);
+    return {
+      storageProvider: 'cloudflare-r2',
+      storagePath: data.storagePath || storagePath,
+      downloadUrl: data.downloadUrl,
+      mimeType: finalMime,
+      sizeBytes: uploadBlob.size,
+      width,
+      height,
+      durationSeconds,
+    };
+  }
+
+  // Local test adapter (IndexedDB) — no billing activation required, no Base64 in Firestore
+  await putLocalBlob(storagePath, uploadBlob, finalMime);
+  onProgress?.(100);
+  return {
+    storageProvider: 'local-test',
+    storagePath,
+    mimeType: finalMime,
+    sizeBytes: uploadBlob.size,
+    width,
+    height,
+    durationSeconds,
+  };
+}
+
+export interface ResolvedMediaSource {
+  url: string;
+  revoke: () => void;
+}
+
+/**
+ * Resolves a playable/displayable URL for a BrandMediaItem.
+ * Caller MUST invoke `revoke()` when done to release object URLs and prevent memory leaks.
+ */
+export async function resolveBrandMediaSource(item: BrandMediaItem): Promise<ResolvedMediaSource> {
+  if (item.storageProvider === 'local-test') {
+    const blob = await getLocalBlob(item.storagePath);
+    if (!blob) {
+      throw new Error('Media file is stored locally on another device or was cleared.');
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    return {
+      url: objectUrl,
+      revoke: () => URL.revokeObjectURL(objectUrl),
+    };
+  }
+
+  if (item.storageProvider === 'cloudflare-r2' && REMOTE_ENDPOINT) {
+    const currentUser = auth.currentUser;
+    if (!currentUser) {
+      throw new Error('Sign in required to access brand media.');
+    }
+    const idToken = await currentUser.getIdToken();
+    const res = await fetch(
+      `${REMOTE_ENDPOINT}/media/sign?mediaId=${encodeURIComponent(item.id)}`,
+      {
+        headers: { Authorization: `Bearer ${idToken}` },
+      },
+    );
+    if (!res.ok) {
+      throw new Error('You are not authorized to access this media or it is unavailable.');
+    }
+    const data = (await res.json()) as { url?: string };
+    if (!data.url || !data.url.startsWith('https://')) {
+      throw new Error('Invalid media URL returned by server.');
+    }
+    return { url: data.url, revoke: () => {} };
+  }
+
+  if (item.downloadUrl && item.downloadUrl.startsWith('https://')) {
+    return { url: item.downloadUrl, revoke: () => {} };
+  }
+
+  throw new Error('Media source is not available. Configure remote storage to view this file.');
+}
+
+export async function deleteBrandMediaBlob(
+  item: Pick<BrandMediaItem, 'id' | 'storageProvider' | 'storagePath'>,
+): Promise<void> {
+  if (item.storageProvider === 'local-test') {
+    await deleteLocalBlob(item.storagePath);
+    return;
+  }
+
+  if (item.storageProvider === 'cloudflare-r2' && REMOTE_ENDPOINT) {
+    const currentUser = auth.currentUser;
+    if (!currentUser) return;
+    const idToken = await currentUser.getIdToken();
+    await fetch(`${REMOTE_ENDPOINT}/media/${encodeURIComponent(item.id)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${idToken}` },
+    }).catch(() => {});
+  }
+}

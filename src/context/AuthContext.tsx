@@ -46,11 +46,15 @@ import {
   type ApprovalStatus,
   type BenefitImage,
   type Brand,
+  type BrandMediaItem,
+  type BrandMediaStorageProvider,
+  type BrandMediaType,
   type CoatingCategory,
   type CoatingVariation,
   DEFAULT_COATING_CATEGORIES,
   type LegacyCoatingKey,
   mergeWithDefaultCoatingCategories,
+  sortBrandMedia,
   sortBrandsByPriority,
   sortCoatingCategories,
   sortCoatingVariations,
@@ -69,6 +73,8 @@ interface AuthContextValue {
   setPreviewAsUser: (val: boolean) => void;
   brands: Brand[];
   activeBrands: Brand[];
+  brandMedia: BrandMediaItem[];
+  brandMediaByBrandId: Map<string, { images: BrandMediaItem[]; videos: BrandMediaItem[] }>;
   benefits: BenefitImage[];
   coatingCategories: CoatingCategory[];
   activeCoatingCategories: CoatingCategory[];
@@ -172,6 +178,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [showLastActive, setShowLastActive] = useState(true);
   const [previewAsUser, setPreviewAsUser] = useState(false);
   const [brands, setBrands] = useState<Brand[]>([]);
+  const [brandMedia, setBrandMedia] = useState<BrandMediaItem[]>([]);
   const [benefits, setBenefits] = useState<BenefitImage[]>([]);
   const [coatingCategories, setCoatingCategories] = useState<CoatingCategory[]>(DEFAULT_COATING_CATEGORIES);
   const [coatingVariations, setCoatingVariations] = useState<CoatingVariation[]>([]);
@@ -314,6 +321,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         setApprovalStatus(null);
         setPreviewAsUser(false);
         setBrands([]);
+        setBrandMedia([]);
         setBenefits([]);
         setCoatingCategories(DEFAULT_COATING_CATEGORIES);
         setCoatingVariations([]);
@@ -437,6 +445,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     if (!isActualAdmin && approvalStatus !== 'approved') {
       setBrands([]);
+      setBrandMedia([]);
       setBenefits([]);
       setCoatingCategories(DEFAULT_COATING_CATEGORIES);
       setCoatingVariations([]);
@@ -459,6 +468,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const variationsQuery = isActualAdmin
       ? query(collection(db, 'coatingVariations'))
       : query(collection(db, 'coatingVariations'), where('isActive', '==', true));
+
+    const brandMediaQuery = isActualAdmin
+      ? query(collection(db, 'brandMedia'))
+      : query(collection(db, 'brandMedia'), where('isActive', '==', true));
 
     let brandsLoaded = false;
     let benefitsLoaded = false;
@@ -705,11 +718,49 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       },
     );
 
+    const unsubBrandMedia = onSnapshot(
+      brandMediaQuery,
+      (snapshot) => {
+        const list: BrandMediaItem[] = sortBrandMedia(
+          snapshot.docs.map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              brandId: String(data.brandId ?? ''),
+              type: (data.type === 'video' ? 'video' : 'image') as BrandMediaType,
+              title: String(data.title ?? ''),
+              mimeType: String(data.mimeType ?? ''),
+              sizeBytes: Number(data.sizeBytes ?? 0),
+              width: typeof data.width === 'number' ? data.width : undefined,
+              height: typeof data.height === 'number' ? data.height : undefined,
+              durationSeconds:
+                typeof data.durationSeconds === 'number' ? data.durationSeconds : undefined,
+              storageProvider: (data.storageProvider as BrandMediaStorageProvider) || 'local-test',
+              storagePath: String(data.storagePath ?? ''),
+              downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : undefined,
+              thumbnailUrl: typeof data.thumbnailUrl === 'string' ? data.thumbnailUrl : undefined,
+              sortOrder: Number(data.sortOrder ?? 0),
+              isActive: Boolean(data.isActive),
+              createdBy: String(data.createdBy ?? ''),
+              createdAt: data.createdAt,
+              updatedAt: data.updatedAt,
+            };
+          }),
+        );
+        setBrandMedia(list);
+      },
+      () => {
+        // Isolate media listener errors (e.g. rules not yet deployed) from core app/calculator
+        setBrandMedia([]);
+      },
+    );
+
     return () => {
       unsubBrands();
       unsubBenefits();
       unsubCategories();
       unsubVariations();
+      unsubBrandMedia();
     };
   }, [authReady, user, isActualAdmin, approvalStatus]);
 
@@ -1126,6 +1177,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const brandMediaByBrandId = useMemo(() => {
+    const map = new Map<string, { images: BrandMediaItem[]; videos: BrandMediaItem[] }>();
+    for (const item of brandMedia) {
+      if (!item.brandId || !item.isActive) continue;
+      let bucket = map.get(item.brandId);
+      if (!bucket) {
+        bucket = { images: [], videos: [] };
+        map.set(item.brandId, bucket);
+      }
+      if (item.type === 'image') bucket.images.push(item);
+      else bucket.videos.push(item);
+    }
+    return map;
+  }, [brandMedia]);
+
   const value: AuthContextValue = {
     user,
     authReady,
@@ -1136,6 +1202,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setPreviewAsUser,
     brands,
     activeBrands,
+    brandMedia,
+    brandMediaByBrandId,
     benefits,
     coatingCategories,
     activeCoatingCategories,
