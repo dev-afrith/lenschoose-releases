@@ -161,6 +161,54 @@ export async function validateMediaFile(
 }
 
 /**
+ * Checks whether the current browser/WebView can decode and play the uploaded video
+ * container/codec before storing it, preventing silent black-screen or no-audio failures.
+ */
+export async function probeVideoPlayability(file: Blob): Promise<{
+  playable: boolean;
+  hasDimensions: boolean;
+  warning?: string;
+}> {
+  const url = URL.createObjectURL(file);
+  try {
+    return await new Promise((resolve) => {
+      const video = document.createElement('video');
+      video.preload = 'metadata';
+      video.muted = true;
+      const timer = window.setTimeout(() => {
+        resolve({
+          playable: false,
+          hasDimensions: false,
+          warning: 'Video metadata could not be read. Prefer MP4 (H.264 video + AAC-LC audio) for Android 8+ compatibility.',
+        });
+      }, 4500);
+      video.onloadedmetadata = () => {
+        window.clearTimeout(timer);
+        const hasDims = video.videoWidth > 0 && video.videoHeight > 0;
+        resolve({
+          playable: hasDims,
+          hasDimensions: hasDims,
+          warning: hasDims
+            ? undefined
+            : 'Video track could not be decoded on this device. Use MP4 (H.264 + AAC-LC).',
+        });
+      };
+      video.onerror = () => {
+        window.clearTimeout(timer);
+        resolve({
+          playable: false,
+          hasDimensions: false,
+          warning: 'Unsupported video codec. Convert to MP4 (H.264 video + AAC-LC audio) before uploading.',
+        });
+      };
+      video.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/**
  * Optimizes an image to WebP (with JPEG fallback) while keeping small text &
  * technical optical diagrams sharp. Never overcompresses images.
  */

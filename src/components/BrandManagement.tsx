@@ -22,6 +22,7 @@ import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
 import {
   deleteBrandMediaBlob,
+  isRemoteStorageConfigured,
   uploadBrandMediaBlob,
 } from '../lib/brandMediaStorage';
 import { db } from '../lib/firebase';
@@ -283,6 +284,15 @@ export function BrandManagement({
           const removedIds = mediaDraft.removedIds;
           const totalOps = additions.length + replacements.length + removedIds.length;
           let completedOps = 0;
+
+          const isLocalTestHost =
+            typeof window !== 'undefined' &&
+            (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+          if (totalOps > 0 && !isRemoteStorageConfigured() && !isLocalTestHost) {
+            throw new Error(
+              'Remote brand media storage is not configured yet. Uploading local-test media on a production device is blocked so staff never see unusable media references.',
+            );
+          }
 
           if (totalOps > 0 && targetBrandId) {
             setUploadProgress(5);

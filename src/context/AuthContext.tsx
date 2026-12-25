@@ -1179,8 +1179,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const brandMediaByBrandId = useMemo(() => {
     const map = new Map<string, { images: BrandMediaItem[]; videos: BrandMediaItem[] }>();
+    const isLocalTestHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
     for (const item of brandMedia) {
       if (!item.brandId || !item.isActive) continue;
+      // Never expose device-local test references to production staff devices
+      if (item.storageProvider === 'local-test' && !isLocalTestHost) continue;
       let bucket = map.get(item.brandId);
       if (!bucket) {
         bucket = { images: [], videos: [] };
