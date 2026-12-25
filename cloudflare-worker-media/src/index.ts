@@ -389,7 +389,9 @@ export default {
                 env.B2_APPLICATION_KEY &&
                 env.B2_BUCKET_ID &&
                 env.B2_BUCKET_NAME &&
-                env.HMAC_SIGNING_SECRET,
+                env.HMAC_SIGNING_SECRET &&
+                (env.FIREBASE_SERVICE_ACCOUNT_JSON ||
+                  (env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY)),
             ),
           },
           200,
