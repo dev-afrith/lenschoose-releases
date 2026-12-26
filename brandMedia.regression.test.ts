@@ -98,6 +98,65 @@ test('VideoTranscoderPlugin uses chunked streaming instead of single full-file b
   assert.ok(javaSrc.includes('appendInputChunk'), 'must support chunked appendInputChunk');
   assert.ok(javaSrc.includes('uploadOutput'), 'must support native streaming uploadOutput');
   assert.ok(javaSrc.includes('setFixedLengthStreamingMode'), 'must stream with fixed content length');
+
+  const tsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/videoTranscoder.ts'),
+    'utf8',
+  );
+  assert.ok(tsSrc.includes('512 * 1024'), 'must slice input into bounded 512 KiB chunks');
+  assert.ok(!tsSrc.includes('readAsDataURL'), 'must not load full video as data URL');
+});
+
+test('Admin Passcode feature is completely removed while Authorize Admin is preserved', () => {
+  const adminSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AdminSettings.tsx'),
+    'utf8',
+  );
+  const settingsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/SettingsPage.tsx'),
+    'utf8',
+  );
+  assert.ok(!/passcode/i.test(adminSrc), 'AdminSettings must not contain passcode references');
+  assert.ok(!/passcode/i.test(settingsSrc), 'SettingsPage must not contain passcode references');
+  assert.equal(
+    fs.existsSync(path.resolve(process.cwd(), 'src/lib/passcodeCrypto.ts')),
+    false,
+    'src/lib/passcodeCrypto.ts must not exist in src/',
+  );
+
+  // Authorize Admin preserved intact
+  assert.ok(adminSrc.includes('Authorize Admin'), 'Authorize Admin UI must be preserved');
+  assert.ok(adminSrc.includes('handleGrantAdmin'), 'handleGrantAdmin handler must be preserved');
+  assert.ok(settingsSrc.includes("title=\"Authorize Admin\""), 'Authorize Admin row in SettingsPage must be preserved');
+});
+
+test('Deletion failure recovery & idempotent retry in BrandManagement and Worker', () => {
+  const bmSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/BrandManagement.tsx'),
+    'utf8',
+  );
+  const storageSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/lib/brandMediaStorage.ts'),
+    'utf8',
+  );
+  const workerSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'cloudflare-worker-media/src/index.ts'),
+    'utf8',
+  );
+
+  // deleteBrandMediaBlob throws on non-404 errors so deleteDoc is NOT called on B2 failure/offline
+  assert.ok(storageSrc.includes('if (!res.ok && res.status !== 404)'), '404 is treated idempotently; other errors throw');
+  assert.ok(bmSrc.includes('anyFailed = true;'), 'failed deletion marks item failed and keeps it in removedIds for retry');
+  assert.ok(workerSrc.includes('deletedVersions'), 'Worker DELETE returns deletedVersions (0 when already deleted = idempotent)');
+});
+
+test('Edit Brand preserves actual scroll container position after media save', () => {
+  const bmSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/BrandManagement.tsx'),
+    'utf8',
+  );
+  assert.ok(bmSrc.includes("formRef.current?.closest('.overflow-y-auto')"), 'must capture real scroll container');
+  assert.ok(bmSrc.includes('scrollContainer.scrollTop = savedScrollTop'), 'must restore scrollTop after save');
 });
 
 console.log(`\nALL ${passed} BRAND MEDIA REGRESSION TESTS PASSED.`);

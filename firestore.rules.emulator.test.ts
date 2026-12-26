@@ -1277,7 +1277,29 @@ async function run() {
       );
     });
 
-    assert.equal(passed, 26);
+    // 27. Media reordering (sortOrder update) under published brandMedia rules
+    await check('brandMedia: admin can reorder sortOrder; staff and negative sortOrder rejected', async () => {
+      await assertSucceeds(
+        updateDoc(doc(bootAdminDb, 'brandMedia', 'media_img_1'), {
+          sortOrder: 5,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(approvedStaffDb, 'brandMedia', 'media_img_1'), {
+          sortOrder: 6,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+      await assertFails(
+        updateDoc(doc(bootAdminDb, 'brandMedia', 'media_img_1'), {
+          sortOrder: -1,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+    });
+
+    assert.equal(passed, 27);
     console.log(`\nALL ${passed} SECURITY RULE TEST SUITES PASSED.`);
   } finally {
     await testEnv.cleanup();

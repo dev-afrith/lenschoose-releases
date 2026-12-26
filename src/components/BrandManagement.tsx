@@ -93,6 +93,7 @@ export function BrandManagement({
   const [formSavedNotice, setFormSavedNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const mediaCancelRequestedRef = useRef(false);
+  const formRef = useRef<HTMLFormElement | null>(null);
 
   const editingBrandMedia = useMemo(
     () => (editingId ? brandMedia.filter((m) => m.brandId === editingId) : []),
@@ -621,6 +622,10 @@ export function BrandManagement({
     setFormError(null);
     setFormSavedNotice(null);
 
+    const scrollContainer = formRef.current?.closest('.overflow-y-auto') as HTMLElement | null;
+    const savedScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    const savedWindowY = typeof window !== 'undefined' ? window.scrollY : 0;
+
     try {
       let targetBrandId = editingId ?? '';
       if (editingId) {
@@ -666,7 +671,7 @@ export function BrandManagement({
         }
       }
 
-      // Preserve Edit Brand page after saving media or editing an existing brand
+      // Preserve Edit Brand page and exact scroll position after saving media or editing an existing brand
       if (editingId || hasMediaOps) {
         if (!editingId && targetBrandId) {
           setShowAddForm(false);
@@ -674,6 +679,14 @@ export function BrandManagement({
         }
         setFormSavedNotice('Saved');
         window.setTimeout(() => setFormSavedNotice(null), 3000);
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (scrollContainer) scrollContainer.scrollTop = savedScrollTop;
+            if (typeof window !== 'undefined' && savedWindowY > 0) {
+              window.scrollTo(0, savedWindowY);
+            }
+          });
+        }
       } else {
         await closeForm(true);
       }
@@ -776,6 +789,7 @@ export function BrandManagement({
 
       {(showAddForm || editingId) && (
         <form
+          ref={formRef}
           onSubmit={(e) => void handleSave(e)}
           className="bg-[var(--lc-surface)] border border-[var(--lc-border-strong)] rounded-xl p-5 space-y-4"
         >
