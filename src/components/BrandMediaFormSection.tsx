@@ -2,17 +2,18 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Film,
   Image as ImageIcon,
-  Info,
   Loader2,
   Pencil,
   Plus,
   RefreshCw,
+  RotateCcw,
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useConfirm } from '../context/ConfirmationContext';
 import {
   BRAND_MEDIA_MAX_IMAGE_BYTES,
@@ -20,7 +21,7 @@ import {
   computeFileSha256Hex,
   deriveMediaTitleFromFilename,
   formatMediaBytes,
-  isRemoteStorageConfigured,
+  resolveBrandMediaSource,
   validateMediaFile,
 } from '../lib/brandMediaStorage';
 import type { BrandMediaItem, BrandMediaType } from '../types/lenschoose';
@@ -49,6 +50,7 @@ export interface BrandMediaDraftState {
   additions: StagedMediaAddition[];
   replacements: Record<string, StagedMediaReplacement>;
   renames: Record<string, string>;
+  orderOverrides: Record<string, number>;
   removedIds: string[];
 }
 
@@ -57,6 +59,7 @@ export function createEmptyMediaDraft(): BrandMediaDraftState {
     additions: [],
     replacements: {},
     renames: {},
+    orderOverrides: {},
     removedIds: [],
   };
 }
@@ -78,6 +81,63 @@ export function revokeMediaDraftPreviews(draft: BrandMediaDraftState): void {
   }
 }
 
+function formatDurationBadge(seconds?: number): string | null {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null;
+  const total = Math.round(seconds);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${s < 10 ? '0' : ''}${s}`;
+}
+
+function ExistingMediaThumbnail({ item }: { item: BrandMediaItem }) {
+  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (item.type !== 'image') return;
+    let active = true;
+    let cleanup = () => {};
+    setFailed(false);
+    void resolveBrandMediaSource(item)
+      .then((res) => {
+        if (!active) {
+          res.revoke();
+          return;
+        }
+        cleanup = res.revoke;
+        setThumbUrl(res.url);
+      })
+      .catch(() => {
+        if (active) setFailed(true);
+      });
+    return () => {
+      active = false;
+      cleanup();
+    };
+  }, [item.id, item.storagePath, item.type]);
+
+  if (item.type === 'image' && thumbUrl && !failed) {
+    return (
+      <img
+        src={thumbUrl}
+        alt={item.title}
+        className="w-10 h-10 rounded-md object-cover shrink-0 bg-[var(--lc-header)] border border-[var(--lc-border)]"
+        onError={() => setFailed(true)}
+      />
+    );
+  }
+
+  return (
+    <div className="w-10 h-10 rounded-md bg-[var(--lc-header)] border border-[var(--lc-border)] flex items-center justify-center shrink-0">
+      {item.type === 'video' ? (
+        <Film className="w-4 h-4 text-[var(--lc-accent-text)]" />
+      ) : (
+        <ImageIcon className="w-4 h-4 text-[var(--lc-accent-text)]" />
+      )}
+    </div>
+  );
+}
+
 interface BrandMediaFormSectionProps {
   existingItems: BrandMediaItem[];
   draft: BrandMediaDraftState;
@@ -97,7 +157,6 @@ export function BrandMediaFormSection({
 }: BrandMediaFormSectionProps) {
   const { confirm } = useConfirm();
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [replacingMediaId, setReplacingMediaId] = useState<string | null>(null);
   const [editingTitleKey, setEditingTitleKey] = useState<string | null>(null);
   const [editingTitleValue, setEditingTitleValue] = useState('');
@@ -108,19 +167,33 @@ export function BrandMediaFormSection({
   const videoAddInputRef = useRef<HTMLInputElement | null>(null);
   const replaceInputRef = useRef<HTMLInputElement | null>(null);
 
-  const remoteConfigured = isRemoteStorageConfigured();
+  const sortedExisting = useMemo(() => {
+    return [...existingItems].sort((a, b) => {
+      const oa = draft.orderOverrides[a.id] ?? a.sortOrder;
+      const ob = draft.orderOverrides[b.id] ?? b.sortOrder;
+      if (oa !== ob) return oa - ob;
+      return a.id.localeCompare(b.id);
+    });
+  }, [existingItems, draft.orderOverrides]);
 
-  useEffect(() => {
-    if (!successMsg) return;
-    const t = window.setTimeout(() => setSuccessMsg(null), 3000);
-    return () => window.clearTimeout(t);
-  }, [successMsg]);
-
-  const activeExisting = existingItems.filter((item) => !draft.removedIds.includes(item.id));
-  const existingImages = activeExisting.filter((i) => i.type === 'image');
-  const existingVideos = activeExisting.filter((i) => i.type === 'video');
+  const existingImages = useMemo(
+    () => sortedExisting.filter((i) => i.type === 'image'),
+    [sortedExisting],
+  );
+  const existingVideos = useMemo(
+    () => sortedExisting.filter((i) => i.type === 'video'),
+    [sortedExisting],
+  );
   const addedImages = draft.additions.filter((i) => i.type === 'image');
   const addedVideos = draft.additions.filter((i) => i.type === 'video');
+
+  const totalStoredBytes = useMemo(
+    () =>
+      existingItems
+        .filter((i) => !draft.removedIds.includes(i.id))
+        .reduce((sum, i) => sum + (Number.isFinite(i.sizeBytes) ? i.sizeBytes : 0), 0),
+    [existingItems, draft.removedIds],
+  );
 
   const handleAddFiles = async (type: BrandMediaType, files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -141,7 +214,7 @@ export function BrandMediaFormSection({
         const bytes = await file.arrayBuffer();
         materializedFile = new File([bytes], file.name, { type: check.verifiedMime });
       } catch {
-        errors.push(`Unable to read "${file.name}" from device storage. Please pick the file again.`);
+        errors.push(`Unable to read "${file.name}". Please pick the file again.`);
         continue;
       }
       const contentHash = await computeFileSha256Hex(materializedFile);
@@ -150,7 +223,7 @@ export function BrandMediaFormSection({
         (draft.additions.some((a) => a.contentHash === contentHash) ||
           validAdditions.some((a) => a.contentHash === contentHash))
       ) {
-        errors.push(`"${file.name}" is already added and was skipped to avoid a duplicate.`);
+        errors.push(`"${file.name}" is already added.`);
         continue;
       }
       const tempId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -178,9 +251,6 @@ export function BrandMediaFormSection({
         ...prev,
         additions: [...prev.additions, ...validAdditions],
       }));
-      setSuccessMsg(
-        `Staged ${validAdditions.length} ${type}${validAdditions.length > 1 ? 's' : ''}. Click Save to apply.`,
-      );
     }
   };
 
@@ -191,7 +261,7 @@ export function BrandMediaFormSection({
     if (!replaceInputRef.current || !target) return;
     replaceInputRef.current.accept =
       target.type === 'image'
-        ? 'image/webp,image/jpeg,image/png'
+        ? 'image/webp,image/jpeg,image/png,image/bmp,image/heic,image/heif'
         : 'video/mp4,video/webm,video/quicktime';
     replaceInputRef.current.value = '';
     replaceInputRef.current.click();
@@ -212,7 +282,16 @@ export function BrandMediaFormSection({
       return;
     }
 
-    const previewUrl = URL.createObjectURL(file);
+    let materializedFile: File = file;
+    try {
+      const bytes = await file.arrayBuffer();
+      materializedFile = new File([bytes], file.name, { type: check.verifiedMime });
+    } catch {
+      setErrorMsg(`Unable to read "${file.name}". Please pick the file again.`);
+      return;
+    }
+
+    const previewUrl = URL.createObjectURL(materializedFile);
     onChangeDraft((prev) => {
       const oldRep = prev.replacements[mediaId];
       if (oldRep) {
@@ -228,7 +307,7 @@ export function BrandMediaFormSection({
           ...prev.replacements,
           [mediaId]: {
             mediaId,
-            file,
+            file: materializedFile,
             verifiedMime: check.verifiedMime,
             needsTranscode: check.needsTranscode,
             title: deriveMediaTitleFromFilename(file.name, target.title),
@@ -237,16 +316,16 @@ export function BrandMediaFormSection({
         },
       };
     });
-    setSuccessMsg(`Replacement staged for "${target.title}". Click Save to apply.`);
   };
 
   const handleRemoveExisting = async (mediaId: string) => {
     const target = existingItems.find((i) => i.id === mediaId);
     const ok = await confirm({
-      title: 'Remove Media',
-      message: `Remove "${target?.title || 'this item'}" when you save changes?`,
-      confirmLabel: 'Remove',
+      title: 'Delete Media?',
+      message: `Mark "${target?.title || 'this item'}" for permanent deletion when you save?`,
+      confirmLabel: 'Mark for Delete',
       variant: 'danger',
+      icon: 'delete',
     });
     if (!ok) return;
     onChangeDraft((prev) => {
@@ -266,6 +345,43 @@ export function BrandMediaFormSection({
           ? prev.removedIds
           : [...prev.removedIds, mediaId],
       };
+    });
+  };
+
+  const handleUndoRemoveExisting = (mediaId: string) => {
+    onChangeDraft((prev) => ({
+      ...prev,
+      removedIds: prev.removedIds.filter((id) => id !== mediaId),
+    }));
+  };
+
+  const handleMoveExisting = (
+    list: BrandMediaItem[],
+    index: number,
+    direction: -1 | 1,
+  ) => {
+    const swapIndex = index + direction;
+    if (swapIndex < 0 || swapIndex >= list.length) return;
+    const reordered = [...list];
+    const [moved] = reordered.splice(index, 1);
+    reordered.splice(swapIndex, 0, moved);
+
+    // Reassign sequential sortOrder values cleanly across this media type
+    const existingOrders = list
+      .map((item, idx) => draft.orderOverrides[item.id] ?? item.sortOrder ?? idx + 1)
+      .sort((a, b) => a - b);
+
+    onChangeDraft((prev) => {
+      const nextOverrides = { ...prev.orderOverrides };
+      reordered.forEach((item, idx) => {
+        const nextOrder = existingOrders[idx] ?? idx + 1;
+        if (nextOrder === item.sortOrder) {
+          delete nextOverrides[item.id];
+        } else {
+          nextOverrides[item.id] = nextOrder;
+        }
+      });
+      return { ...prev, orderOverrides: nextOverrides };
     });
   };
 
@@ -324,24 +440,44 @@ export function BrandMediaFormSection({
     cancelRename();
   };
 
-  const renderMediaRow = (item: BrandMediaItem) => {
+  const renderMediaRow = (item: BrandMediaItem, index: number, list: BrandMediaItem[]) => {
+    const isPendingDelete = draft.removedIds.includes(item.id);
     const replacement = draft.replacements[item.id];
     const displayTitle = replacement ? replacement.title : draft.renames[item.id] ?? item.title;
     const isEditingThis = editingTitleKey === `ex_${item.id}`;
     const isVideo = item.type === 'video';
+    const durationText = isVideo ? formatDurationBadge(item.durationSeconds) : null;
+
     return (
       <div
         key={item.id}
-        className="flex items-center justify-between gap-2 p-2 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface-alt)]"
+        className={`flex items-center justify-between gap-2 p-2 rounded-lg border transition-colors ${
+          isPendingDelete
+            ? 'border-[var(--lc-danger-border)] bg-[var(--lc-danger-bg)] opacity-80'
+            : 'border-[var(--lc-border)] bg-[var(--lc-surface-alt)]'
+        }`}
       >
-        <div className="flex items-center gap-2 min-w-0 flex-1">
-          <div className="w-8 h-8 rounded bg-[var(--lc-header)] flex items-center justify-center shrink-0">
-            {isVideo ? (
-              <Film className="w-4 h-4 text-[var(--lc-accent-text)]" />
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+          {replacement ? (
+            !isVideo ? (
+              <img
+                src={replacement.previewUrl}
+                alt={displayTitle}
+                className="w-10 h-10 rounded-md object-cover shrink-0 bg-[var(--lc-header)]"
+              />
             ) : (
-              <ImageIcon className="w-4 h-4 text-[var(--lc-accent-text)]" />
-            )}
-          </div>
+              <video
+                src={`${replacement.previewUrl}#t=0.1`}
+                preload="metadata"
+                muted
+                playsInline
+                className="w-10 h-10 rounded-md object-cover shrink-0 bg-[var(--lc-header)]"
+              />
+            )
+          ) : (
+            <ExistingMediaThumbnail item={item} />
+          )}
+
           <div className="min-w-0 flex-1">
             {isEditingThis ? (
               <div className="flex items-center gap-1">
@@ -359,43 +495,45 @@ export function BrandMediaFormSection({
                     }
                   }}
                   aria-label="Edit media display name"
-                  className="w-full min-w-0 h-7 px-2 rounded border border-[var(--lc-accent)] bg-[var(--lc-input)] text-xs text-[var(--lc-text)] focus:outline-none"
+                  className="w-full min-w-0 h-8 px-2 rounded border border-[var(--lc-accent)] bg-[var(--lc-input)] text-xs text-[var(--lc-text)] focus:outline-none"
                   autoFocus
                 />
                 <button
                   type="button"
                   onClick={() => commitRenameExisting(item)}
                   aria-label="Save media name"
-                  className="p-1 text-emerald-600 hover:bg-emerald-500/10 rounded shrink-0"
+                  className="p-2 text-emerald-600 hover:bg-emerald-500/10 rounded shrink-0"
                 >
-                  <Check className="w-3.5 h-3.5" />
+                  <Check className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
                   onClick={cancelRename}
                   aria-label="Cancel rename"
-                  className="p-1 text-[var(--lc-text-subtle)] hover:bg-[var(--lc-hover)] rounded shrink-0"
+                  className="p-2 text-[var(--lc-text-subtle)] hover:bg-[var(--lc-hover)] rounded shrink-0"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             ) : (
               <>
-                <div className="text-xs font-medium text-[var(--lc-text)] truncate">
+                <div
+                  className={`text-xs font-medium truncate ${
+                    isPendingDelete
+                      ? 'line-through text-[var(--lc-danger-text)]'
+                      : 'text-[var(--lc-text)]'
+                  }`}
+                >
                   {displayTitle}
                 </div>
-                <div className="text-[10px] text-[var(--lc-text-subtle)] truncate">
-                  {replacement
-                    ? `Replacement staged · ${formatMediaBytes(replacement.file.size)}${
-                        replacement.needsTranscode ? ' · Auto-convert to MP4' : ''
-                      }`
-                    : draft.renames[item.id]
-                      ? `Rename staged · ${formatMediaBytes(item.sizeBytes)}`
+                <div className="text-[11px] text-[var(--lc-text-subtle)] truncate">
+                  {isPendingDelete
+                    ? 'Pending delete · Save Changes to remove'
+                    : replacement
+                      ? formatMediaBytes(replacement.file.size)
                       : `${formatMediaBytes(item.sizeBytes)}${
-                          isVideo && typeof item.durationSeconds === 'number' && item.durationSeconds > 0
-                            ? ` · ${Math.round(item.durationSeconds)}s`
-                            : ''
-                        }${item.storageProvider === 'local-test' ? ' · Local test' : ''}`}
+                          durationText ? ` · ${durationText}` : ''
+                        }`}
                 </div>
               </>
             )}
@@ -403,37 +541,75 @@ export function BrandMediaFormSection({
         </div>
 
         {!isEditingThis && (
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => startRename(`ex_${item.id}`, displayTitle)}
-              title="Rename media"
-              aria-label={`Rename ${displayTitle}`}
-              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-[var(--lc-accent-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-50"
-            >
-              <Pencil className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => handleReplaceTrigger(item.id)}
-              title="Replace media"
-              className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-[var(--lc-text)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded disabled:opacity-50"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span className="hidden sm:inline">Replace</span>
-            </button>
-            <button
-              type="button"
-              disabled={disabled}
-              onClick={() => handleRemoveExisting(item.id)}
-              title="Remove media"
-              aria-label={`Remove ${displayTitle}`}
-              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded disabled:opacity-50"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
+          <div className="flex items-center gap-0.5 shrink-0">
+            {isPendingDelete ? (
+              <button
+                type="button"
+                disabled={disabled}
+                onClick={() => handleUndoRemoveExisting(item.id)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[var(--lc-text)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded-md disabled:opacity-50"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                Undo
+              </button>
+            ) : (
+              <>
+                {list.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={disabled || index === 0}
+                      onClick={() => handleMoveExisting(list, index, -1)}
+                      title="Move up"
+                      aria-label={`Move ${displayTitle} up`}
+                      className="p-2 text-[var(--lc-text-subtle)] hover:text-[var(--lc-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-30"
+                    >
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={disabled || index === list.length - 1}
+                      onClick={() => handleMoveExisting(list, index, 1)}
+                      title="Move down"
+                      aria-label={`Move ${displayTitle} down`}
+                      className="p-2 text-[var(--lc-text-subtle)] hover:text-[var(--lc-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-30"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => startRename(`ex_${item.id}`, displayTitle)}
+                  title="Rename"
+                  aria-label={`Rename ${displayTitle}`}
+                  className="p-2 text-[var(--lc-text-subtle)] hover:text-[var(--lc-accent-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-50"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => handleReplaceTrigger(item.id)}
+                  title="Replace"
+                  aria-label={`Replace ${displayTitle}`}
+                  className="p-2 text-[var(--lc-text-subtle)] hover:text-[var(--lc-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-50"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => void handleRemoveExisting(item.id)}
+                  title="Delete"
+                  aria-label={`Delete ${displayTitle}`}
+                  className="p-2 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded disabled:opacity-50"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -448,17 +624,21 @@ export function BrandMediaFormSection({
         key={add.tempId}
         className="flex items-center justify-between gap-2 p-2 rounded-lg border border-dashed border-[var(--lc-accent)] bg-[var(--lc-soft-bg)]"
       >
-        <div className="flex items-center gap-2 min-w-0 flex-1">
+        <div className="flex items-center gap-2.5 min-w-0 flex-1">
           {!isVideo ? (
             <img
               src={add.previewUrl}
               alt={add.title}
-              className="w-8 h-8 rounded object-cover shrink-0 bg-[var(--lc-header)]"
+              className="w-10 h-10 rounded-md object-cover shrink-0 bg-[var(--lc-header)]"
             />
           ) : (
-            <div className="w-8 h-8 rounded bg-[var(--lc-header)] flex items-center justify-center shrink-0">
-              <Film className="w-4 h-4 text-[var(--lc-accent-text)]" />
-            </div>
+            <video
+              src={`${add.previewUrl}#t=0.1`}
+              preload="metadata"
+              muted
+              playsInline
+              className="w-10 h-10 rounded-md object-cover shrink-0 bg-[var(--lc-header)]"
+            />
           )}
           <div className="min-w-0 flex-1">
             {isEditingThis ? (
@@ -477,24 +657,24 @@ export function BrandMediaFormSection({
                     }
                   }}
                   aria-label="Edit pending media name"
-                  className="w-full min-w-0 h-7 px-2 rounded border border-[var(--lc-accent)] bg-[var(--lc-input)] text-xs text-[var(--lc-text)] focus:outline-none"
+                  className="w-full min-w-0 h-8 px-2 rounded border border-[var(--lc-accent)] bg-[var(--lc-input)] text-xs text-[var(--lc-text)] focus:outline-none"
                   autoFocus
                 />
                 <button
                   type="button"
                   onClick={() => commitRenameAddition(add.tempId)}
                   aria-label="Save media name"
-                  className="p-1 text-emerald-600 hover:bg-emerald-500/10 rounded shrink-0"
+                  className="p-2 text-emerald-600 hover:bg-emerald-500/10 rounded shrink-0"
                 >
-                  <Check className="w-3.5 h-3.5" />
+                  <Check className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
                   onClick={cancelRename}
                   aria-label="Cancel rename"
-                  className="p-1 text-[var(--lc-text-subtle)] hover:bg-[var(--lc-hover)] rounded shrink-0"
+                  className="p-2 text-[var(--lc-text-subtle)] hover:bg-[var(--lc-hover)] rounded shrink-0"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
             ) : (
@@ -502,8 +682,7 @@ export function BrandMediaFormSection({
                 <div className="text-xs font-medium text-[var(--lc-text)] truncate">
                   {add.title}
                 </div>
-                <div className="text-[10px] text-[var(--lc-accent-text)] truncate">
-                  {add.needsTranscode ? 'Will auto-convert to MP4 · ' : 'Pending upload · '}
+                <div className="text-[11px] text-[var(--lc-accent-text)] truncate">
                   {formatMediaBytes(add.file.size)}
                 </div>
               </>
@@ -511,14 +690,14 @@ export function BrandMediaFormSection({
           </div>
         </div>
         {!isEditingThis && (
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-0.5 shrink-0">
             <button
               type="button"
               disabled={disabled}
               onClick={() => startRename(`add_${add.tempId}`, add.title)}
-              title="Rename pending media"
-              aria-label={`Rename staged ${add.title}`}
-              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-[var(--lc-accent-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-50"
+              title="Rename"
+              aria-label={`Rename ${add.title}`}
+              className="p-2 text-[var(--lc-text-subtle)] hover:text-[var(--lc-accent-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-50"
             >
               <Pencil className="w-3.5 h-3.5" />
             </button>
@@ -526,8 +705,8 @@ export function BrandMediaFormSection({
               type="button"
               disabled={disabled}
               onClick={() => handleRemoveAddition(add.tempId)}
-              aria-label={`Remove staged ${add.title}`}
-              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded shrink-0 disabled:opacity-50"
+              aria-label={`Remove ${add.title}`}
+              className="p-2 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded shrink-0 disabled:opacity-50"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -539,43 +718,28 @@ export function BrandMediaFormSection({
 
   return (
     <div className="space-y-3 pt-2 border-t border-[var(--lc-border)]">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
         <span className="text-xs font-bold uppercase tracking-wide text-[var(--lc-text)]">
-          Brand Media
+          Brand Media{totalStoredBytes > 0 ? ` · ${formatMediaBytes(totalStoredBytes)}` : ''}
         </span>
-        <span className="text-[10px] text-[var(--lc-text-subtle)]">
+        <span className="text-[11px] text-[var(--lc-text-subtle)]">
           Images ≤ {formatMediaBytes(BRAND_MEDIA_MAX_IMAGE_BYTES)} · Videos ≤{' '}
           {formatMediaBytes(BRAND_MEDIA_MAX_VIDEO_BYTES)}
         </span>
       </div>
 
-      {!remoteConfigured && (
-        <div className="flex items-start gap-2 p-2.5 rounded-lg bg-[var(--lc-warn-bg)] border border-[var(--lc-warn-border)] text-[11px] text-[var(--lc-warn-text)]">
-          <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-          <span>
-            Local test storage mode: media files stay in this device&apos;s browser/app storage (no billing enabled and no Base64 videos written to Firestore). Configure the Backblaze B2 Media Worker endpoint for cross-device staff playback.
-          </span>
-        </div>
-      )}
-
       {errorMsg && (
-        <div className="p-2.5 rounded-lg bg-[var(--lc-danger-bg)] border border-[var(--lc-danger-border)] text-[11px] text-[var(--lc-danger-text)]">
+        <div className="p-2.5 rounded-lg bg-[var(--lc-danger-bg)] border border-[var(--lc-danger-border)] text-xs text-[var(--lc-danger-text)]">
           {errorMsg}
-        </div>
-      )}
-
-      {successMsg && (
-        <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-700 dark:text-emerald-300">
-          {successMsg}
         </div>
       )}
 
       {uploadProgress !== null && (
         <div className="space-y-1">
-          <div className="flex items-center justify-between text-[11px] text-[var(--lc-text-muted)]">
+          <div className="flex items-center justify-between text-xs text-[var(--lc-text-muted)]">
             <span className="inline-flex items-center gap-1.5">
               <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--lc-accent-text)]" />
-              {uploadStatusText || 'Uploading media...'}
+              {uploadStatusText || 'Saving…'}
             </span>
             <span className="font-mono-tabular font-semibold">{Math.round(uploadProgress)}%</span>
           </div>
@@ -620,22 +784,22 @@ export function BrandMediaFormSection({
         }}
       />
 
-      {/* Images Subsection (collapsible, tablet-friendly) */}
+      {/* Images Subsection */}
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => setImagesOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]"
+            className="inline-flex items-center gap-1.5 py-1 text-xs font-semibold text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]"
           >
-            {imagesOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            {imagesOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
             Images ({existingImages.length + addedImages.length})
           </button>
           <button
             type="button"
             disabled={disabled}
             onClick={() => imageAddInputRef.current?.click()}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] border border-[var(--lc-border-strong)] rounded-lg disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] border border-[var(--lc-border-strong)] rounded-lg disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
             Add Images
@@ -643,28 +807,28 @@ export function BrandMediaFormSection({
         </div>
         {imagesOpen && (existingImages.length > 0 || addedImages.length > 0) && (
           <div className="space-y-1.5">
-            {existingImages.map(renderMediaRow)}
+            {existingImages.map((item, idx) => renderMediaRow(item, idx, existingImages))}
             {addedImages.map(renderAdditionRow)}
           </div>
         )}
       </div>
 
-      {/* Videos Subsection (collapsible, tablet-friendly) */}
+      {/* Videos Subsection */}
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
             onClick={() => setVideosOpen((v) => !v)}
-            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]"
+            className="inline-flex items-center gap-1.5 py-1 text-xs font-semibold text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]"
           >
-            {videosOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            {videosOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
             Videos ({existingVideos.length + addedVideos.length})
           </button>
           <button
             type="button"
             disabled={disabled}
             onClick={() => videoAddInputRef.current?.click()}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] border border-[var(--lc-border-strong)] rounded-lg disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[var(--lc-accent-text)] bg-[var(--lc-soft-bg)] hover:bg-[var(--lc-soft-hover)] border border-[var(--lc-border-strong)] rounded-lg disabled:opacity-50"
           >
             <Plus className="w-3.5 h-3.5" />
             Add Videos
@@ -672,7 +836,7 @@ export function BrandMediaFormSection({
         </div>
         {videosOpen && (existingVideos.length > 0 || addedVideos.length > 0) && (
           <div className="space-y-1.5">
-            {existingVideos.map(renderMediaRow)}
+            {existingVideos.map((item, idx) => renderMediaRow(item, idx, existingVideos))}
             {addedVideos.map(renderAdditionRow)}
           </div>
         )}

@@ -48,6 +48,38 @@ function formatTime(seconds: number): string {
   return `${m}:${s < 10 ? '0' : ''}${s}`;
 }
 
+function ViewerStripThumb({ item, mode }: { item: BrandMediaItem; mode: BrandMediaType }) {
+  const [thumbUrl, setThumbUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (mode !== 'image') return;
+    let active = true;
+    let cleanup = () => {};
+    void resolveBrandMediaSource(item)
+      .then((res) => {
+        if (!active) {
+          res.revoke();
+          return;
+        }
+        cleanup = res.revoke;
+        setThumbUrl(res.url);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      cleanup();
+    };
+  }, [item.id, item.storagePath, mode]);
+
+  if (mode === 'image' && thumbUrl) {
+    return <img src={thumbUrl} alt="" className="w-6 h-6 rounded object-cover shrink-0 bg-slate-800" />;
+  }
+  return mode === 'image' ? (
+    <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+  ) : (
+    <Film className="w-3.5 h-3.5 shrink-0" />
+  );
+}
+
 export function BrandMediaViewerModal({
   brandName,
   mode,
@@ -947,11 +979,9 @@ export function BrandMediaViewerModal({
                     : 'bg-slate-900 border-slate-700 text-slate-300 hover:bg-slate-800'
                 }`}
               >
-                {mode === 'image' ? (
-                  <ImageIcon className="w-3.5 h-3.5 shrink-0" />
-                ) : (
-                  <Film className="w-3.5 h-3.5 shrink-0" />
-                )}
+                {
+                  <ViewerStripThumb item={item} mode={mode} />
+                }
                 <span className="max-w-[160px] truncate">{item.title || `${titleLabel} ${idx + 1}`}</span>
               </button>
             );

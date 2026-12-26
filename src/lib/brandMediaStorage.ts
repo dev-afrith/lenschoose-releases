@@ -1,7 +1,10 @@
 import { auth } from './firebase';
 import {
   isNativeVideoTranscoderAvailable,
+  readTranscodedOutputAsBlob,
+  releaseTranscodedOutput,
   transcodeVideoOnAndroid,
+  uploadTranscodedVideoOnAndroid,
 } from './videoTranscoder';
 import type {
   BrandMediaItem,
@@ -170,7 +173,9 @@ export async function validateMediaFile(
   if (file.size > maxBytes) {
     return {
       valid: false,
-      error: `File "${file.name}" exceeds the ${formatMediaBytes(maxBytes)} limit.`,
+      error: expectedType === 'video'
+        ? 'Video exceeds the 50 MB limit.'
+        : 'Image exceeds the 10 MB limit.',
     };
   }
 
@@ -179,7 +184,7 @@ export async function validateMediaFile(
     if (!detected || !(BRAND_MEDIA_ALLOWED_IMAGE_MIMES as readonly string[]).includes(detected)) {
       return {
         valid: false,
-        error: `We couldn't use "${file.name}". Please choose a standard JPEG, PNG, WebP, BMP, or HEIC/HEIF photo.`,
+        error: `"${file.name}" is not a supported image format.`,
       };
     }
     return { valid: true, verifiedMime: detected };
@@ -188,7 +193,7 @@ export async function validateMediaFile(
   if (!detected || !(BRAND_MEDIA_ALLOWED_VIDEO_MIMES as readonly string[]).includes(detected)) {
     return {
       valid: false,
-      error: `We couldn't use "${file.name}". Please choose an MP4, MOV, or WebM video with sound.`,
+      error: 'This video format is not supported on this device.',
     };
   }
 
@@ -199,7 +204,7 @@ export async function validateMediaFile(
     }
     return {
       valid: false,
-      error: `"${file.name}" isn't in MP4 format. Please upload from the Android app for automatic conversion, or convert it to MP4 (H.264 video with sound).`,
+      error: 'This video format is not supported in this browser. Please upload from the Android app or choose a standard MP4 video.',
     };
   }
   const codecCheck = await inspectMp4Codecs(file);
@@ -207,7 +212,7 @@ export async function validateMediaFile(
     if (canAutoTranscode) {
       return { valid: true, verifiedMime: detected, needsTranscode: true };
     }
-    return { valid: false, error: codecCheck.error };
+    return { valid: false, error: 'This video format is not supported in this browser.' };
   }
   return { valid: true, verifiedMime: detected, needsTranscode: false };
 }
@@ -553,6 +558,103 @@ function mimeToExt(mime: string): string {
   }
 }
 
+export function toFriendlyMediaError(err: unknown, fallback: string): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  if (raw) console.warn('[BrandMedia]', raw);
+  const lower = raw.toLowerCase();
+  if (
+    (typeof navigator !== 'undefined' && navigator.onLine === false) ||
+    lower.includes('failed to fetch') ||
+    lower.includes('networkerror') ||
+    lower.includes('network request failed') ||
+    lower.includes('offline')
+  ) {
+    return 'No internet connection.';
+  }
+  if (lower.includes('not enough storage')) {
+    return 'Not enough storage space.';
+  }
+  if (lower.includes('exceeds the 50 mb') || lower.includes('413')) {
+    return 'Video exceeds the 50 MB limit.';
+  }
+  if (lower.includes('not supported on this device') || lower.includes('unsupported video')) {
+    return 'This video format is not supported on this device.';
+  }
+  if (lower.includes('not authorized') || lower.includes('permission') || lower.includes('401') || lower.includes('403')) {
+    return 'You do not have permission for this action.';
+  }
+  if (lower.includes('cancelled')) {
+    return 'Operation cancelled.';
+  }
+  if (lower.includes('{') || /\b(400|404|429|500|502|503)\b/.test(lower)) {
+    return fallback;
+  }
+  return raw || fallback;
+}
+
+function uploadBlobWithProgress(params: {
+  url: string;
+  idToken: string;
+  brandId: string;
+  mediaId: string;
+  type: BrandMediaType;
+  mimeType: string;
+  blob: Blob;
+  onProgress?: (percent: number) => void;
+}): Promise<{
+  storageProvider?: BrandMediaStorageProvider;
+  storagePath?: string;
+  downloadUrl?: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', params.url, true);
+    xhr.setRequestHeader('Authorization', `Bearer ${params.idToken}`);
+    xhr.setRequestHeader('X-Brand-Id', params.brandId);
+    xhr.setRequestHeader('X-Media-Id', params.mediaId);
+    xhr.setRequestHeader('X-Media-Type', params.type);
+    xhr.setRequestHeader('Content-Type', params.mimeType);
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        params.onProgress?.(Math.max(0, Math.min(100, Math.round((ev.loaded / ev.total) * 100))));
+      }
+    };
+
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(xhr.responseText ? JSON.parse(xhr.responseText) : {});
+        } catch {
+          resolve({});
+        }
+      } else {
+        console.warn('[BrandMedia] Upload failed:', xhr.status, xhr.responseText);
+        if (xhr.status === 413) {
+          reject(new Error(params.type === 'video' ? 'Video exceeds the 50 MB limit.' : 'Image exceeds the 10 MB limit.'));
+        } else if (xhr.status === 401 || xhr.status === 403) {
+          reject(new Error('You do not have permission for this action.'));
+        } else {
+          reject(new Error('Upload failed. Please try again.'));
+        }
+      }
+    };
+
+    xhr.onerror = () => {
+      reject(
+        new Error(
+          typeof navigator !== 'undefined' && navigator.onLine === false
+            ? 'No internet connection.'
+            : 'Upload failed. Please try again.',
+        ),
+      );
+    };
+
+    xhr.onabort = () => reject(new Error('Operation cancelled.'));
+    xhr.send(params.blob);
+  });
+}
+
 export async function uploadBrandMediaBlob(params: {
   brandId: string;
   mediaId: string;
@@ -572,91 +674,124 @@ export async function uploadBrandMediaBlob(params: {
   let width: number | undefined;
   let height: number | undefined;
   let durationSeconds: number | undefined;
+  let nativeOutputToken: string | null = null;
+  let nativeOutputSizeBytes = 0;
 
-  if (type === 'image') {
-    onStageChange?.(`Optimizing "${file.name}"...`);
-    const optimized = await optimizeBrandImageFile(file, verifiedMime);
-    uploadBlob = optimized.blob;
-    finalMime = optimized.mimeType;
-    width = optimized.width > 0 ? optimized.width : undefined;
-    height = optimized.height > 0 ? optimized.height : undefined;
-    onProgress?.(40);
-  } else {
-    if (needsTranscode && isNativeVideoTranscoderAvailable()) {
-      onStageChange?.(`Converting "${file.name}" to MP4 (H.264)...`);
-      const transcoded = await transcodeVideoOnAndroid(file, (pct) => {
-        onProgress?.(Math.min(60, Math.round(pct * 0.6)));
-      });
-      uploadBlob = transcoded.blob;
-      finalMime = transcoded.mimeType;
-    }
-    onStageChange?.(`Reading video metadata...`);
-    // Never strip audio or re-encode video in browser JS (preserves original audio track & keeps APK tiny).
-    const meta = await readVideoDimensions(uploadBlob);
-    width = meta.width;
-    height = meta.height;
-    durationSeconds = meta.durationSeconds;
-    onProgress?.(65);
-  }
-
-  onStageChange?.(`Uploading "${file.name}"...`);
-
-  const ext = mimeToExt(finalMime);
   const safeBrand = sanitizePathSegment(brandId);
   const safeMedia = sanitizePathSegment(mediaId);
-  const storagePath = `brand-media/${safeBrand}/${type}s/${safeMedia}.${ext}`;
 
-  if (REMOTE_ENDPOINT) {
-    const currentUser = auth.currentUser;
-    if (!currentUser) {
-      throw new Error('Authentication required to upload brand media.');
+  try {
+    if (type === 'image') {
+      onStageChange?.('Preparing…');
+      const optimized = await optimizeBrandImageFile(file, verifiedMime);
+      uploadBlob = optimized.blob;
+      finalMime = optimized.mimeType;
+      width = optimized.width > 0 ? optimized.width : undefined;
+      height = optimized.height > 0 ? optimized.height : undefined;
+      onProgress?.(35);
+    } else if (needsTranscode && isNativeVideoTranscoderAvailable()) {
+      onStageChange?.('Converting…');
+      const transcoded = await transcodeVideoOnAndroid(file, (pct) => {
+        onProgress?.(Math.max(5, Math.min(55, Math.round(pct * 0.55))));
+      });
+      nativeOutputToken = transcoded.outputToken;
+      nativeOutputSizeBytes = transcoded.sizeBytes;
+      finalMime = transcoded.mimeType;
+      width = transcoded.width;
+      height = transcoded.height;
+      durationSeconds = transcoded.durationSeconds;
+      onProgress?.(58);
+    } else {
+      onStageChange?.('Preparing…');
+      const meta = await readVideoDimensions(file);
+      width = meta.width;
+      height = meta.height;
+      durationSeconds = meta.durationSeconds;
+      onProgress?.(20);
     }
-    const idToken = await currentUser.getIdToken();
-    const res = await fetch(`${REMOTE_ENDPOINT}/media/upload`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        'X-Brand-Id': safeBrand,
-        'X-Media-Id': safeMedia,
-        'X-Media-Type': type,
-        'Content-Type': finalMime,
-      },
-      body: uploadBlob,
-    });
-    if (!res.ok) {
-      const errText = await res.text().catch(() => '');
-      throw new Error(errText || `Remote upload failed (${res.status}).`);
+
+    const ext = mimeToExt(finalMime);
+    const storagePath = `brand-media/${safeBrand}/${type}s/${safeMedia}.${ext}`;
+
+    onStageChange?.('Uploading…');
+
+    if (REMOTE_ENDPOINT) {
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        throw new Error('Sign in required.');
+      }
+      const idToken = await currentUser.getIdToken();
+
+      if (nativeOutputToken) {
+        const data = await uploadTranscodedVideoOnAndroid({
+          outputToken: nativeOutputToken,
+          uploadUrl: `${REMOTE_ENDPOINT}/media/upload`,
+          idToken,
+          brandId: safeBrand,
+          mediaId: safeMedia,
+          onProgress: (pct) => {
+            onProgress?.(58 + Math.round(pct * 0.42));
+          },
+        });
+        onProgress?.(100);
+        return {
+          storageProvider: (data.storageProvider as BrandMediaStorageProvider) || 'backblaze-b2',
+          storagePath: data.storagePath || storagePath,
+          downloadUrl: data.downloadUrl,
+          mimeType: finalMime,
+          sizeBytes: nativeOutputSizeBytes,
+          width,
+          height,
+          durationSeconds,
+        };
+      }
+
+      const basePct = type === 'image' ? 35 : 20;
+      const data = await uploadBlobWithProgress({
+        url: `${REMOTE_ENDPOINT}/media/upload`,
+        idToken,
+        brandId: safeBrand,
+        mediaId: safeMedia,
+        type,
+        mimeType: finalMime,
+        blob: uploadBlob,
+        onProgress: (pct) => {
+          onProgress?.(basePct + Math.round(pct * ((100 - basePct) / 100)));
+        },
+      });
+      onProgress?.(100);
+      return {
+        storageProvider: data.storageProvider || 'backblaze-b2',
+        storagePath: data.storagePath || storagePath,
+        downloadUrl: data.downloadUrl,
+        mimeType: finalMime,
+        sizeBytes: uploadBlob.size,
+        width,
+        height,
+        durationSeconds,
+      };
     }
-    const data = (await res.json()) as {
-      storageProvider?: BrandMediaStorageProvider;
-      storagePath?: string;
-      downloadUrl?: string;
-    };
+
+    // Local test adapter (IndexedDB)
+    if (nativeOutputToken) {
+      uploadBlob = await readTranscodedOutputAsBlob(nativeOutputToken);
+    }
+    await putLocalBlob(storagePath, uploadBlob, finalMime);
     onProgress?.(100);
     return {
-      storageProvider: data.storageProvider || 'backblaze-b2',
-      storagePath: data.storagePath || storagePath,
-      downloadUrl: data.downloadUrl,
+      storageProvider: 'local-test',
+      storagePath,
       mimeType: finalMime,
       sizeBytes: uploadBlob.size,
       width,
       height,
       durationSeconds,
     };
+  } finally {
+    if (nativeOutputToken) {
+      await releaseTranscodedOutput(nativeOutputToken);
+    }
   }
-
-  // Local test adapter (IndexedDB) — no billing activation required, no Base64 in Firestore
-  await putLocalBlob(storagePath, uploadBlob, finalMime);
-  onProgress?.(100);
-  return {
-    storageProvider: 'local-test',
-    storagePath,
-    mimeType: finalMime,
-    sizeBytes: uploadBlob.size,
-    width,
-    height,
-    durationSeconds,
-  };
 }
 
 export interface ResolvedMediaSource {
@@ -879,11 +1014,18 @@ export async function deleteBrandMediaBlob(
     REMOTE_ENDPOINT
   ) {
     const currentUser = auth.currentUser;
-    if (!currentUser) return;
+    if (!currentUser) {
+      throw new Error('Sign in required.');
+    }
     const idToken = await currentUser.getIdToken();
-    await fetch(`${REMOTE_ENDPOINT}/media/${encodeURIComponent(item.id)}`, {
+    const res = await fetch(`${REMOTE_ENDPOINT}/media/${encodeURIComponent(item.id)}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${idToken}` },
-    }).catch(() => {});
+    });
+    if (!res.ok && res.status !== 404) {
+      const errText = await res.text().catch(() => '');
+      console.warn('[BrandMedia] Remote delete failed:', res.status, errText);
+      throw new Error('Delete failed. Please try again.');
+    }
   }
 }
