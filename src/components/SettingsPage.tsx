@@ -440,8 +440,8 @@ export function SettingsPage({
             />
             <SettingsRow
               icon={BookOpen}
-              title="What's New — v1.1.10"
-              subtitle="Coating Management 2.0, brand pricing, swipe & drag-to-reorder"
+              title="What's New — v1.1.12"
+              subtitle="Brand Media, smoother image zoom, and tablet improvements"
               onClick={() => onReplayTutorial?.('whats-new')}
             />
             <SettingsRow

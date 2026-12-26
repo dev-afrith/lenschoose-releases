@@ -159,4 +159,21 @@ test('Edit Brand preserves actual scroll container position after media save', (
   assert.ok(bmSrc.includes('scrollContainer.scrollTop = savedScrollTop'), 'must restore scrollTop after save');
 });
 
+test('What\'s New v1.1.12 tutorial cards enforce role-based filtering and clean clinical wording', () => {
+  const tutSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/TutorialOverlay.tsx'),
+    'utf8',
+  );
+  assert.ok(tutSrc.includes("export const TUTORIAL_VERSION = 'v1.1.7';"), 'Getting Started version preserved');
+  assert.ok(tutSrc.includes("export const WHATS_NEW_VERSION = 'v1.1.12';"), 'Whats New version bumped to v1.1.12');
+  const wnSection = tutSrc.slice(tutSrc.indexOf('const WHATS_NEW_CARDS'), tutSrc.indexOf('interface TutorialOverlayProps'));
+  const cardMatches = wnSection.match(/id:\s*'wn112-/g) ?? [];
+  const adminMatches = wnSection.match(/adminOnly:\s*true/g) ?? [];
+  assert.equal(cardMatches.length, 7, 'Must have 7 v1.1.12 cards total');
+  assert.equal(adminMatches.length, 2, 'Must have 2 admin-only cards (5 common for staff)');
+  for (const forbidden of ['Firebase', 'Backblaze', 'Cloudflare', 'codec', 'Media3', 'API']) {
+    assert.ok(!wnSection.toLowerCase().includes(forbidden.toLowerCase()), `Must not mention ${forbidden}`);
+  }
+});
+
 console.log(`\nALL ${passed} BRAND MEDIA REGRESSION TESTS PASSED.`);
