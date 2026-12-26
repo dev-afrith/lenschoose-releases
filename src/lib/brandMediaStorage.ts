@@ -375,8 +375,10 @@ export async function optimizeBrandImageFile(
     });
     return await drawFromSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
   } catch {
-    // Strategy 3: Safe fallback — upload original magic-byte-verified image without failing
-    return { blob: file, mimeType: safeFallbackMime, width: 0, height: 0 };
+    // Reject corrupted or unviewable images rather than silently uploading them
+    throw new Error(
+      'Unable to decode this image file. It may be corrupted or an unsupported variant. Please select a valid JPEG, PNG, or WebP image.',
+    );
   }
 }
 
