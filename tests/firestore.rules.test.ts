@@ -1,6 +1,6 @@
 /**
  * Security Rules Verification Specification for LensChoose
- * Covers the Dirty Dozen adversarial payloads in security_spec.md.
+ * Covers the Dirty Dozen adversarial payloads in docs/security_spec.md.
  */
 
 export const DIRTY_DOZEN_CASES = [

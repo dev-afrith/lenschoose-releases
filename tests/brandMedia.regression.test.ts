@@ -7,8 +7,8 @@ import {
   formatMediaBytes,
   invalidateBrandMediaCache,
   toFriendlyMediaError,
-} from './src/lib/brandMediaStorage';
-import { sortBrandMedia, type BrandMediaItem } from './src/types/lenschoose';
+} from '../src/lib/brandMediaStorage';
+import { sortBrandMedia, type BrandMediaItem } from '../src/types/lenschoose';
 
 let passed = 0;
 function test(name: string, fn: () => void) {

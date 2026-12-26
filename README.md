@@ -93,3 +93,11 @@
 - Brand media is stored in a private Backblaze B2 bucket and streamed exclusively through an authenticated Cloudflare Worker with short-lived signed URLs and live Firestore role verification.
 - Pending, rejected, revoked, and unauthenticated users cannot access clinic pricing, staff lists, or brand media.
 - All Firestore collections are protected by strict server-side Security Rules.
+
+---
+
+## Documentation
+
+- [Android Build Guide](docs/ANDROID_BUILD_GUIDE.md)
+- [Codebase Summary](docs/CODEBASE_SUMMARY.md)
+- [Security Specification](docs/security_spec.md)

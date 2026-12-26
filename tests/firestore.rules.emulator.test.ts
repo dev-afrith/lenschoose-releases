@@ -21,7 +21,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { recoverStaffRegistration, type RegistrationRecoveryStore } from './cloudflare-worker/src/registration-recovery';
+import { recoverStaffRegistration, type RegistrationRecoveryStore } from '../cloudflare-worker/src/registration-recovery';
 
 const PROJECT_ID = 'pristine-charger-3drm3';
 const BOOTSTRAP_EMAIL = 'ishwaryasaravanakumar1@gmail.com';
