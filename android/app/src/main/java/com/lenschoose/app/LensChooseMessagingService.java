@@ -93,11 +93,12 @@ public class LensChooseMessagingService extends MessagingService {
             getResources(),
             R.drawable.krishna_notification_logo
         );
-        Bitmap largeIcon = createSquareWhiteBitmap(rawLogo);
+        Bitmap largeIcon = createCircularSafeLargeIcon(rawLogo);
 
         long sentTime = remoteMessage.getSentTime();
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_lenschoose)
+            .setColor(ContextCompat.getColor(this, R.color.colorAccent))
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
@@ -116,19 +117,33 @@ public class LensChooseMessagingService extends MessagingService {
         NotificationManagerCompat.from(this).notify(notificationId, builder.build());
     }
 
-    private Bitmap createSquareWhiteBitmap(Bitmap src) {
+    /**
+     * Places the original Krishna Eye Care logo centered inside a 256x256 white square
+     * with circular-safe padding (72% max width) so circular OS masks on Android 12+
+     * phones and tablets never clip the eye emblem or typography.
+     */
+    private Bitmap createCircularSafeLargeIcon(Bitmap src) {
         if (src == null) return null;
         int w = src.getWidth();
         int h = src.getHeight();
         if (w <= 0 || h <= 0) return src;
-        if (w == h) return src;
-        int size = Math.max(w, h);
-        Bitmap square = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        final int targetSize = 256;
+        final float maxContentWidth = targetSize * 0.72f;
+        final float maxContentHeight = targetSize * 0.72f;
+        float scale = Math.min(maxContentWidth / w, maxContentHeight / h);
+        int drawW = Math.max(1, Math.round(w * scale));
+        int drawH = Math.max(1, Math.round(h * scale));
+        Bitmap scaled = Bitmap.createScaledBitmap(src, drawW, drawH, true);
+
+        Bitmap square = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(square);
         canvas.drawColor(Color.WHITE);
-        float left = (size - w) / 2f;
-        float top = (size - h) / 2f;
-        canvas.drawBitmap(src, left, top, null);
+        float left = (targetSize - drawW) / 2f;
+        float top = (targetSize - drawH) / 2f;
+        canvas.drawBitmap(scaled, left, top, null);
+        if (scaled != src && !scaled.isRecycled()) {
+            scaled.recycle();
+        }
         return square;
     }
 
