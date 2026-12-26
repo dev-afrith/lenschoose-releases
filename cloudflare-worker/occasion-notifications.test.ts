@@ -3,6 +3,7 @@ import {
   ANNUAL_OCCASION_DATES,
   buildOccasionNotificationId,
   getIstDateString,
+  getUnresolvedAnnualOccasionsForYear,
   OCCASION_TEMPLATES,
   resolveOccasionsForDate,
 } from './src/occasion-calendar';
@@ -10,6 +11,7 @@ import {
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
   isRecipientEligible,
+  OCCASION_FCM_TTL_SECONDS,
   type OccasionSweepDeps,
   runOccasionNotificationSweep,
 } from './src/occasion-scheduler';
@@ -290,6 +292,51 @@ async function run() {
     assert.equal(m.claimed.size, 0);
     assert.equal(m.notifications.size, 0);
     assert.equal(m.sentTokens.length, 0);
+  });
+
+  await check('FCM TTL expiry (8 hours / 28800s) prevents stale festival greetings arriving days later', async () => {
+    const seenTtls: (number | undefined)[] = [];
+    const m = makeMockDeps({
+      sendFcm: async ({ ttlSeconds }) => {
+        seenTtls.push(ttlSeconds);
+        return 'sent';
+      },
+    });
+    await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'),
+      deps: m.deps,
+    });
+    assert.ok(seenTtls.length === 4);
+    assert.ok(seenTtls.every((t) => t === OCCASION_FCM_TTL_SECONDS && t === 28800));
+  });
+
+  await check('Crash after claiming ledger blocks blind duplicate resend on retry', async () => {
+    const m = makeMockDeps();
+    // Simulate a previous Worker instance that claimed the ledger and crashed mid-send
+    m.claimed.add('occasion_new_year_2027-01-01');
+    const res = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:45:00Z'),
+      deps: m.deps,
+    });
+    assert.equal(res.deliveries[0].skippedAlreadyClaimed, true);
+    assert.equal(m.sentTokens.length, 0);
+  });
+
+  await check('Future-year fixed occasions continue automatically & missing annual dates reported without guessing', () => {
+    for (const yr of [2028, 2029, 2030]) {
+      assert.equal(resolveOccasionsForDate(`${yr}-01-01`).confirmed[0].id, 'new_year');
+      assert.equal(resolveOccasionsForDate(`${yr}-01-26`).confirmed[0].id, 'republic_day');
+      assert.equal(resolveOccasionsForDate(`${yr}-03-08`).confirmed[0].id, 'womens_day');
+      assert.equal(resolveOccasionsForDate(`${yr}-05-01`).confirmed[0].id, 'may_day');
+      assert.equal(resolveOccasionsForDate(`${yr}-08-15`).confirmed[0].id, 'independence_day');
+      assert.equal(resolveOccasionsForDate(`${yr}-10-02`).confirmed[0].id, 'gandhi_jayanti');
+      assert.equal(resolveOccasionsForDate(`${yr}-12-25`).confirmed[0].id, 'christmas');
+      const unresolved = getUnresolvedAnnualOccasionsForYear(yr);
+      assert.equal(unresolved.length, 11);
+    }
+    // 2027 has 4 provisional lunar observances unresolved
+    const unresolved2027 = getUnresolvedAnnualOccasionsForYear(2027).sort();
+    assert.deepEqual(unresolved2027, ['bakrid', 'milad_un_nabi', 'muharram', 'ramzan']);
   });
 
   console.log(`\nALL ${passed} OCCASION NOTIFICATION TEST SUITES PASSED.`);

@@ -21,6 +21,8 @@ import {
   type ResolvedOccasion,
 } from './occasion-calendar';
 
+export const OCCASION_FCM_TTL_SECONDS = 28800; // 8 hours — prevents stale greetings arriving days later
+
 export type FcmDeliveryOutcome = 'sent' | 'invalid' | 'transient' | 'ambiguous';
 
 export interface EligibleUserRecord {
@@ -63,6 +65,7 @@ export interface OccasionSweepDeps {
     notificationId: string;
     occasionId: string;
     appVersionCode?: number;
+    ttlSeconds?: number;
   }) => Promise<FcmDeliveryOutcome>;
 }
 
@@ -219,6 +222,7 @@ export async function runOccasionNotificationSweep(params: {
           notificationId: occasion.notificationId,
           occasionId: occasion.id,
           appVersionCode: target.appVersionCode,
+          ttlSeconds: OCCASION_FCM_TTL_SECONDS,
         });
 
         // Retry ONLY confirmed transient failures — NEVER retry ambiguous outcomes
@@ -232,6 +236,7 @@ export async function runOccasionNotificationSweep(params: {
             notificationId: occasion.notificationId,
             occasionId: occasion.id,
             appVersionCode: target.appVersionCode,
+            ttlSeconds: OCCASION_FCM_TTL_SECONDS,
           });
         }
 

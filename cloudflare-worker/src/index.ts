@@ -861,8 +861,13 @@ async function sendFcmMessage(
   bodyText: string,
   dataPayload: Record<string, string>,
   appVersionCode?: number,
+  ttlSeconds?: number,
 ): Promise<'sent' | 'invalid' | 'error'> {
   const dedupTag = dataPayload.notificationId || dataPayload.feedbackId || '';
+  const ttlProp =
+    typeof ttlSeconds === 'number' && Number.isFinite(ttlSeconds) && ttlSeconds >= 60
+      ? { ttl: `${Math.floor(ttlSeconds)}s` }
+      : {};
   const useDataOnlyNative = typeof appVersionCode === 'number' && appVersionCode >= 13;
   const message = useDataOnlyNative
     ? {
@@ -874,6 +879,7 @@ async function sendFcmMessage(
         },
         android: {
           priority: 'high',
+          ...ttlProp,
         },
       }
     : {
@@ -885,6 +891,7 @@ async function sendFcmMessage(
         data: dataPayload,
         android: {
           priority: 'high',
+          ...ttlProp,
           notification: {
             channel_id: 'lenschoose_alerts',
             icon: 'ic_stat_lenschoose',
@@ -1131,7 +1138,7 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
           },
         ]);
       },
-      sendFcm: async ({ token, title, body, notificationId, appVersionCode }) => {
+      sendFcm: async ({ token, title, body, notificationId, appVersionCode, ttlSeconds }) => {
         const tok = await ensureToken();
         const raw = await sendFcmMessage(
           env,
@@ -1141,6 +1148,7 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
           body,
           { notificationId, type: 'notification' },
           appVersionCode,
+          ttlSeconds,
         );
         const mapped: FcmDeliveryOutcome =
           raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';

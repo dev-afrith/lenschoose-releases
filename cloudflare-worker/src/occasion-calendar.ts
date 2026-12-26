@@ -384,3 +384,21 @@ export function resolveOccasionsForDate(
 
   return { confirmed, provisional };
 }
+
+/**
+ * Reports changing-date occasions that do not yet have a `confirmed` entry
+ * for the requested year. Ensures future years never silently reuse old dates.
+ */
+export function getUnresolvedAnnualOccasionsForYear(
+  year: number,
+  annualMap: Record<number, AnnualOccasionDate[]> = ANNUAL_OCCASION_DATES,
+): string[] {
+  const confirmedIds = new Set(
+    (annualMap[year] ?? [])
+      .filter((e) => e.confirmationStatus === 'confirmed')
+      .map((e) => e.occasionId),
+  );
+  return OCCASION_TEMPLATES.filter((t) => t.dateType === 'annual' && !confirmedIds.has(t.id)).map(
+    (t) => t.id,
+  );
+}
