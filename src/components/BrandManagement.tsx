@@ -7,21 +7,40 @@ import {
   updateDoc,
 } from 'firebase/firestore';
 import {
+  AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
   ChevronDown,
   Layers,
   ListOrdered,
+  Loader2,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
+import {
+  deleteBrandMediaBlob,
+  invalidateBrandMediaCache,
+  isRemoteStorageConfigured,
+  toFriendlyMediaError,
+  uploadBrandMediaBlob,
+} from '../lib/brandMediaStorage';
+import { cancelAndroidVideoTranscode } from '../lib/videoTranscoder';
 import { db } from '../lib/firebase';
 import { type Brand, formatCurrency, sanitizeDecimalInput } from '../types/lenschoose';
+import {
+  type BrandMediaDraftState,
+  BrandMediaFormSection,
+  createEmptyMediaDraft,
+  revokeMediaDraftPreviews,
+} from './BrandMediaFormSection';
 import { LensPriorityManager } from './LensPriorityManager';
 
 interface BrandManagementProps {
@@ -35,7 +54,7 @@ export function BrandManagement({
   onOpenCoatingVariations,
   registerBackHandler,
 }: BrandManagementProps = {}) {
-  const { user, brands, effectiveRole } = useAuth();
+  const { user, brands, brandMedia, effectiveRole } = useAuth();
   const { confirm, confirmAsync } = useConfirm();
   const [search, setSearch] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'inactive'>('all');
@@ -48,8 +67,38 @@ export function BrandManagement({
   const [baseCostInput, setBaseCostInput] = useState('');
   const [descInput, setDescInput] = useState('');
   const [isActiveInput, setIsActiveInput] = useState(true);
+  const [mediaDraft, setMediaDraft] = useState<BrandMediaDraftState>(() =>
+    createEmptyMediaDraft(),
+  );
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
+  const [mediaSaveDialog, setMediaSaveDialog] = useState<{
+    open: boolean;
+    brandId: string;
+    brandName: string;
+    total: number;
+    completed: number;
+    running: boolean;
+    currentFile: string;
+    stage: string;
+    percent: number | null;
+    items: {
+      id: string;
+      name: string;
+      status: 'pending' | 'converting' | 'uploading' | 'saving' | 'deleting' | 'done' | 'error';
+      error?: string;
+    }[];
+  } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [formSavedNotice, setFormSavedNotice] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const mediaCancelRequestedRef = useRef(false);
+  const formRef = useRef<HTMLFormElement | null>(null);
+
+  const editingBrandMedia = useMemo(
+    () => (editingId ? brandMedia.filter((m) => m.brandId === editingId) : []),
+    [brandMedia, editingId],
+  );
 
   const priorityIndexById = useMemo(() => {
     const map = new Map<string, number>();
@@ -80,6 +129,10 @@ export function BrandManagement({
         return true;
       }
       if (showAddForm || editingId) {
+        revokeMediaDraftPreviews(mediaDraft);
+        setMediaDraft(createEmptyMediaDraft());
+        setUploadProgress(null);
+        setUploadStatusText(null);
         setShowAddForm(false);
         setEditingId(null);
         setFormError(null);
@@ -88,7 +141,7 @@ export function BrandManagement({
       return false;
     });
     return () => registerBackHandler(null);
-  }, [registerBackHandler, showPriorityView, showAddForm, editingId]);
+  }, [registerBackHandler, showPriorityView, showAddForm, editingId, mediaDraft]);
 
   if (effectiveRole !== 'admin') {
     return (
@@ -123,6 +176,10 @@ export function BrandManagement({
   };
 
   const openAdd = () => {
+    revokeMediaDraftPreviews(mediaDraft);
+    setMediaDraft(createEmptyMediaDraft());
+    setUploadProgress(null);
+    setUploadStatusText(null);
     setEditingId(null);
     setNameInput('');
     setBaseCostInput('');
@@ -145,6 +202,10 @@ export function BrandManagement({
     });
     if (!ok) return;
     setShowAddForm(false);
+    revokeMediaDraftPreviews(mediaDraft);
+    setMediaDraft(createEmptyMediaDraft());
+    setUploadProgress(null);
+    setUploadStatusText(null);
     setEditingId(brand.id);
     setNameInput(brand.name);
     setBaseCostInput(String(brand.baseCost));
@@ -154,9 +215,18 @@ export function BrandManagement({
   };
 
   const closeForm = async (force = false) => {
+    const hasMediaChanges =
+      mediaDraft.additions.length > 0 ||
+      Object.keys(mediaDraft.replacements).length > 0 ||
+      Object.keys(mediaDraft.renames).length > 0 ||
+      Object.keys(mediaDraft.orderOverrides).length > 0 ||
+      mediaDraft.removedIds.length > 0;
     const hasUnsaved =
       !force &&
-      (nameInput.trim() !== '' || baseCostInput.trim() !== '' || descInput.trim() !== '');
+      (nameInput.trim() !== '' ||
+        baseCostInput.trim() !== '' ||
+        descInput.trim() !== '' ||
+        hasMediaChanges);
     if (hasUnsaved) {
       const ok = await confirm({
         title: 'Discard Unsaved Changes?',
@@ -167,14 +237,355 @@ export function BrandManagement({
       });
       if (!ok) return;
     }
+    revokeMediaDraftPreviews(mediaDraft);
+    setMediaDraft(createEmptyMediaDraft());
+    setUploadProgress(null);
+    setUploadStatusText(null);
     setShowAddForm(false);
     setEditingId(null);
     setFormError(null);
   };
 
+  const runMediaOperations = async (
+    targetBrandId: string,
+    brandName: string,
+    draftSnapshot: BrandMediaDraftState,
+  ): Promise<boolean> => {
+    if (!user) return false;
+    const additions = [...draftSnapshot.additions];
+    const replacements = Object.values(draftSnapshot.replacements);
+    const renames = Object.entries(draftSnapshot.renames);
+    const orderUpdates = Object.entries(draftSnapshot.orderOverrides);
+    const removedIds = [...draftSnapshot.removedIds];
+    const totalOps =
+      replacements.length + renames.length + orderUpdates.length + additions.length + removedIds.length;
+    if (totalOps === 0) return true;
+
+    const isLocalTestHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+    if (!isRemoteStorageConfigured() && !isLocalTestHost) {
+      setFormError('Media upload is unavailable right now.');
+      return false;
+    }
+
+    mediaCancelRequestedRef.current = false;
+    let completedOps = 0;
+    let anyFailed = false;
+
+    const trackerItems = [
+      ...replacements.map((r) => ({ id: r.mediaId, name: r.title, status: 'pending' as const })),
+      ...renames.map(([id, t]) => ({ id: `ren_${id}`, name: t, status: 'pending' as const })),
+      ...orderUpdates.map(([id]) => ({
+        id: `ord_${id}`,
+        name: editingBrandMedia.find((m) => m.id === id)?.title || 'Reorder',
+        status: 'pending' as const,
+      })),
+      ...additions.map((a) => ({ id: a.tempId, name: a.title, status: 'pending' as const })),
+      ...removedIds.map((id) => ({
+        id: `del_${id}`,
+        name: editingBrandMedia.find((m) => m.id === id)?.title || id,
+        status: 'pending' as const,
+      })),
+    ];
+
+    setMediaSaveDialog({
+      open: true,
+      brandId: targetBrandId,
+      brandName,
+      total: totalOps,
+      completed: 0,
+      running: true,
+      currentFile: trackerItems[0]?.name || '',
+      stage: 'Preparing…',
+      percent: 0,
+      items: trackerItems,
+    });
+    setUploadProgress(0);
+
+    const updateItemStatus = (
+      id: string,
+      status: 'pending' | 'converting' | 'uploading' | 'saving' | 'deleting' | 'done' | 'error',
+      error?: string,
+    ) => {
+      setMediaSaveDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((it) => (it.id === id ? { ...it, status, error } : it)),
+            }
+          : prev,
+      );
+    };
+
+    const advanceCompleted = (itemId: string) => {
+      completedOps += 1;
+      const pct = Math.round((completedOps / totalOps) * 100);
+      setUploadProgress(pct);
+      setMediaSaveDialog((prev) =>
+        prev
+          ? {
+              ...prev,
+              completed: completedOps,
+              percent: pct,
+              items: prev.items.map((it) => (it.id === itemId ? { ...it, status: 'done' } : it)),
+            }
+          : prev,
+      );
+    };
+
+    // 1. Replacements
+    for (const rep of replacements) {
+      if (mediaCancelRequestedRef.current) break;
+      const existing = editingBrandMedia.find((m) => m.id === rep.mediaId);
+      if (!existing || existing.brandId !== targetBrandId) continue;
+      try {
+        updateItemStatus(rep.mediaId, rep.needsTranscode ? 'converting' : 'uploading');
+        setMediaSaveDialog((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentFile: existing.title,
+                stage: rep.needsTranscode ? 'Converting…' : 'Uploading…',
+              }
+            : prev,
+        );
+        const uploaded = await uploadBrandMediaBlob({
+          brandId: targetBrandId,
+          mediaId: rep.mediaId,
+          type: existing.type,
+          file: rep.file,
+          verifiedMime: rep.verifiedMime,
+          needsTranscode: rep.needsTranscode,
+          onStageChange: (stage) => {
+            setUploadStatusText(stage);
+            setMediaSaveDialog((prev) => (prev ? { ...prev, stage } : prev));
+          },
+          onProgress: (p) => {
+            const overall = Math.round(((completedOps + p / 100) / totalOps) * 100);
+            setUploadProgress(overall);
+            setMediaSaveDialog((prev) => (prev ? { ...prev, percent: overall } : prev));
+          },
+        });
+        updateItemStatus(rep.mediaId, 'saving');
+        setMediaSaveDialog((prev) => (prev ? { ...prev, stage: 'Saving…' } : prev));
+        const updatePayload: Record<string, unknown> = {
+          brandId: existing.brandId,
+          type: existing.type,
+          title: rep.title,
+          mimeType: uploaded.mimeType,
+          sizeBytes: uploaded.sizeBytes,
+          storageProvider: uploaded.storageProvider,
+          storagePath: uploaded.storagePath,
+          sortOrder: draftSnapshot.orderOverrides[rep.mediaId] ?? existing.sortOrder,
+          isActive: existing.isActive,
+          createdBy: existing.createdBy,
+          createdAt: existing.createdAt,
+          updatedAt: serverTimestamp(),
+        };
+        if (uploaded.downloadUrl) updatePayload.downloadUrl = uploaded.downloadUrl;
+        if (uploaded.width) updatePayload.width = uploaded.width;
+        if (uploaded.height) updatePayload.height = uploaded.height;
+        if (typeof uploaded.durationSeconds === 'number') {
+          updatePayload.durationSeconds = uploaded.durationSeconds;
+        }
+        await updateDoc(doc(db, 'brandMedia', rep.mediaId), updatePayload);
+        if (existing.storagePath !== uploaded.storagePath) {
+          await deleteBrandMediaBlob(existing).catch(() => {});
+        }
+        invalidateBrandMediaCache(rep.mediaId);
+        setMediaDraft((prev) => {
+          const nextRep = { ...prev.replacements };
+          delete nextRep[rep.mediaId];
+          return { ...prev, replacements: nextRep };
+        });
+        advanceCompleted(rep.mediaId);
+      } catch (err) {
+        anyFailed = true;
+        updateItemStatus(rep.mediaId, 'error', toFriendlyMediaError(err, 'Upload failed. Please try again.'));
+      }
+    }
+
+    // 1b. Renames (metadata-only — zero B2 re-upload)
+    for (const [renameId, nextTitle] of renames) {
+      if (mediaCancelRequestedRef.current) break;
+      const existing = editingBrandMedia.find((m) => m.id === renameId);
+      if (!existing || existing.brandId !== targetBrandId) continue;
+      const trimmedTitle = nextTitle.trim().slice(0, 120);
+      if (!trimmedTitle) continue;
+      const trackerId = `ren_${renameId}`;
+      try {
+        updateItemStatus(trackerId, 'saving');
+        setMediaSaveDialog((prev) =>
+          prev ? { ...prev, currentFile: trimmedTitle, stage: 'Saving…', percent: null } : prev,
+        );
+        await updateDoc(doc(db, 'brandMedia', renameId), {
+          title: trimmedTitle,
+          updatedAt: serverTimestamp(),
+        });
+        setMediaDraft((prev) => {
+          const nextRen = { ...prev.renames };
+          delete nextRen[renameId];
+          return { ...prev, renames: nextRen };
+        });
+        advanceCompleted(trackerId);
+      } catch (err) {
+        anyFailed = true;
+        updateItemStatus(trackerId, 'error', toFriendlyMediaError(err, 'Save failed. Please try again.'));
+      }
+    }
+
+    // 1c. Reordering (metadata-only)
+    for (const [orderId, nextOrder] of orderUpdates) {
+      if (mediaCancelRequestedRef.current) break;
+      const existing = editingBrandMedia.find((m) => m.id === orderId);
+      if (!existing || existing.brandId !== targetBrandId) continue;
+      const trackerId = `ord_${orderId}`;
+      try {
+        updateItemStatus(trackerId, 'saving');
+        setMediaSaveDialog((prev) =>
+          prev ? { ...prev, currentFile: existing.title, stage: 'Saving…', percent: null } : prev,
+        );
+        await updateDoc(doc(db, 'brandMedia', orderId), {
+          sortOrder: nextOrder,
+          updatedAt: serverTimestamp(),
+        });
+        setMediaDraft((prev) => {
+          const nextOrd = { ...prev.orderOverrides };
+          delete nextOrd[orderId];
+          return { ...prev, orderOverrides: nextOrd };
+        });
+        advanceCompleted(trackerId);
+      } catch (err) {
+        anyFailed = true;
+        updateItemStatus(trackerId, 'error', toFriendlyMediaError(err, 'Save failed. Please try again.'));
+      }
+    }
+
+    // 2. Additions
+    let nextSortOrder =
+      editingBrandMedia.reduce((max, item) => Math.max(max, item.sortOrder), 0) + 1;
+    for (const add of additions) {
+      if (mediaCancelRequestedRef.current) break;
+      try {
+        updateItemStatus(add.tempId, add.needsTranscode ? 'converting' : 'uploading');
+        setMediaSaveDialog((prev) =>
+          prev
+            ? {
+                ...prev,
+                currentFile: add.title,
+                stage: add.needsTranscode ? 'Converting…' : 'Uploading…',
+              }
+            : prev,
+        );
+        const mediaRef = doc(collection(db, 'brandMedia'));
+        const uploaded = await uploadBrandMediaBlob({
+          brandId: targetBrandId,
+          mediaId: mediaRef.id,
+          type: add.type,
+          file: add.file,
+          verifiedMime: add.verifiedMime,
+          needsTranscode: add.needsTranscode,
+          onStageChange: (stage) => {
+            setUploadStatusText(stage);
+            setMediaSaveDialog((prev) => (prev ? { ...prev, stage } : prev));
+          },
+          onProgress: (p) => {
+            const overall = Math.round(((completedOps + p / 100) / totalOps) * 100);
+            setUploadProgress(overall);
+            setMediaSaveDialog((prev) => (prev ? { ...prev, percent: overall } : prev));
+          },
+        });
+        updateItemStatus(add.tempId, 'saving');
+        setMediaSaveDialog((prev) => (prev ? { ...prev, stage: 'Saving…' } : prev));
+        const docPayload: Record<string, unknown> = {
+          brandId: targetBrandId,
+          type: add.type,
+          title: add.title,
+          mimeType: uploaded.mimeType,
+          sizeBytes: uploaded.sizeBytes,
+          storageProvider: uploaded.storageProvider,
+          storagePath: uploaded.storagePath,
+          sortOrder: nextSortOrder++,
+          isActive: true,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
+        if (uploaded.downloadUrl) docPayload.downloadUrl = uploaded.downloadUrl;
+        if (uploaded.width) docPayload.width = uploaded.width;
+        if (uploaded.height) docPayload.height = uploaded.height;
+        if (typeof uploaded.durationSeconds === 'number') {
+          docPayload.durationSeconds = uploaded.durationSeconds;
+        }
+        await setDoc(mediaRef, docPayload);
+        setMediaDraft((prev) => ({
+          ...prev,
+          additions: prev.additions.filter((a) => a.tempId !== add.tempId),
+        }));
+        advanceCompleted(add.tempId);
+      } catch (err) {
+        anyFailed = true;
+        updateItemStatus(add.tempId, 'error', toFriendlyMediaError(err, 'Upload failed. Please try again.'));
+      }
+    }
+
+    // 3. Permanent Deletions — Delete B2 object FIRST while Firestore doc still exists
+    //    so Worker can resolve storagePath, then delete Firestore metadata & invalidate cache.
+    for (const removeId of removedIds) {
+      if (mediaCancelRequestedRef.current) break;
+      const existing = editingBrandMedia.find((m) => m.id === removeId);
+      if (!existing || existing.brandId !== targetBrandId) {
+        setMediaDraft((prev) => ({
+          ...prev,
+          removedIds: prev.removedIds.filter((id) => id !== removeId),
+        }));
+        advanceCompleted(`del_${removeId}`);
+        continue;
+      }
+      const trackerId = `del_${removeId}`;
+      try {
+        updateItemStatus(trackerId, 'deleting');
+        setMediaSaveDialog((prev) =>
+          prev ? { ...prev, currentFile: existing.title, stage: 'Deleting…', percent: null } : prev,
+        );
+        await deleteBrandMediaBlob(existing);
+        await deleteDoc(doc(db, 'brandMedia', removeId));
+        invalidateBrandMediaCache(removeId);
+        setMediaDraft((prev) => ({
+          ...prev,
+          removedIds: prev.removedIds.filter((id) => id !== removeId),
+        }));
+        advanceCompleted(trackerId);
+      } catch (err) {
+        anyFailed = true;
+        updateItemStatus(trackerId, 'error', toFriendlyMediaError(err, 'Delete failed. Please try again.'));
+      }
+    }
+
+    setUploadProgress(null);
+    setUploadStatusText(null);
+
+    if (!anyFailed && !mediaCancelRequestedRef.current) {
+      setMediaSaveDialog(null);
+      return true;
+    }
+
+    setMediaSaveDialog((prev) =>
+      prev
+        ? {
+            ...prev,
+            running: false,
+            stage: mediaCancelRequestedRef.current ? 'Cancelled' : 'Failed',
+          }
+        : prev,
+    );
+    return false;
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!user) return;
+    if (!user || saving) return;
 
     const trimmedName = nameInput.trim();
     const parsedCost = Number(baseCostInput);
@@ -193,7 +604,7 @@ export function BrandManagement({
       return;
     }
 
-    await confirmAsync({
+    const ok = await confirm({
       title: editingId ? 'Save Brand Changes?' : 'Add New Brand?',
       message: editingId
         ? 'Are you sure you want to save these changes to this brand?'
@@ -204,38 +615,88 @@ export function BrandManagement({
       ],
       confirmLabel: editingId ? 'Save Changes' : 'Create Brand',
       icon: 'save',
-      onConfirm: async () => {
-        setSaving(true);
-        setFormError(null);
-        try {
-          if (editingId) {
-            const ref = doc(db, 'brands', editingId);
-            await updateDoc(ref, {
-              name: trimmedName,
-              baseCost: parsedCost,
-              description: trimmedDesc,
-              isActive: isActiveInput,
-              updatedAt: serverTimestamp(),
-            });
-          } else {
-            const newRef = doc(collection(db, 'brands'));
-            await setDoc(newRef, {
-              name: trimmedName,
-              baseCost: parsedCost,
-              description: trimmedDesc,
-              isActive: isActiveInput,
-              priorityOrder: brands.length + 1,
-              createdBy: user.uid,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-          await closeForm(true);
-        } finally {
-          setSaving(false);
-        }
-      },
     });
+    if (!ok) return;
+
+    setSaving(true);
+    setFormError(null);
+    setFormSavedNotice(null);
+
+    const scrollContainer = formRef.current?.closest('.overflow-y-auto') as HTMLElement | null;
+    const savedScrollTop = scrollContainer ? scrollContainer.scrollTop : 0;
+    const savedWindowY = typeof window !== 'undefined' ? window.scrollY : 0;
+
+    try {
+      let targetBrandId = editingId ?? '';
+      if (editingId) {
+        const ref = doc(db, 'brands', editingId);
+        await updateDoc(ref, {
+          name: trimmedName,
+          baseCost: parsedCost,
+          description: trimmedDesc,
+          isActive: isActiveInput,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const newRef = doc(collection(db, 'brands'));
+        targetBrandId = newRef.id;
+        await setDoc(newRef, {
+          name: trimmedName,
+          baseCost: parsedCost,
+          description: trimmedDesc,
+          isActive: isActiveInput,
+          priorityOrder: brands.length + 1,
+          createdBy: user.uid,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      const hasMediaOps =
+        mediaDraft.additions.length > 0 ||
+        Object.keys(mediaDraft.replacements).length > 0 ||
+        Object.keys(mediaDraft.renames).length > 0 ||
+        Object.keys(mediaDraft.orderOverrides).length > 0 ||
+        mediaDraft.removedIds.length > 0;
+
+      if (hasMediaOps && targetBrandId) {
+        const allMediaSucceeded = await runMediaOperations(targetBrandId, trimmedName, mediaDraft);
+        if (!allMediaSucceeded) {
+          // Transition new brand into Edit mode so partial media progress is preserved
+          if (!editingId) {
+            setShowAddForm(false);
+            setEditingId(targetBrandId);
+          }
+          return;
+        }
+      }
+
+      // Preserve Edit Brand page and exact scroll position after saving media or editing an existing brand
+      if (editingId || hasMediaOps) {
+        if (!editingId && targetBrandId) {
+          setShowAddForm(false);
+          setEditingId(targetBrandId);
+        }
+        setFormSavedNotice('Saved');
+        window.setTimeout(() => setFormSavedNotice(null), 3000);
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (scrollContainer) scrollContainer.scrollTop = savedScrollTop;
+            if (typeof window !== 'undefined' && savedWindowY > 0) {
+              window.scrollTo(0, savedWindowY);
+            }
+          });
+        }
+      } else {
+        await closeForm(true);
+      }
+    } catch (err) {
+      setFormError(toFriendlyMediaError(err, 'Failed to save changes. Please try again.'));
+    } finally {
+      setSaving(false);
+      setUploadProgress(null);
+      setUploadStatusText(null);
+    }
   };
 
   const handleToggleActive = async (brand: Brand) => {
@@ -328,6 +789,7 @@ export function BrandManagement({
 
       {(showAddForm || editingId) && (
         <form
+          ref={formRef}
           onSubmit={(e) => void handleSave(e)}
           className="bg-[var(--lc-surface)] border border-[var(--lc-border-strong)] rounded-xl p-5 space-y-4"
         >
@@ -348,6 +810,13 @@ export function BrandManagement({
           {formError && (
             <div className="p-3 rounded-lg bg-[var(--lc-danger-bg)] border border-[var(--lc-danger-border)] text-xs text-[var(--lc-danger-text)]">
               {formError}
+            </div>
+          )}
+
+          {formSavedNotice && (
+            <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {formSavedNotice}
             </div>
           )}
 
@@ -409,6 +878,15 @@ export function BrandManagement({
               className="w-full h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
             />
           </div>
+
+          <BrandMediaFormSection
+            existingItems={editingBrandMedia}
+            draft={mediaDraft}
+            onChangeDraft={setMediaDraft}
+            uploadProgress={uploadProgress}
+            uploadStatusText={uploadStatusText}
+            disabled={saving}
+          />
 
           <label className="inline-flex items-center gap-2 text-sm text-[var(--lc-text)] cursor-pointer">
             <input
@@ -576,6 +1054,134 @@ export function BrandManagement({
           })
         )}
       </div>
+
+      {mediaSaveDialog?.open &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[120] bg-black/65 backdrop-blur-[2px] flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Saving brand media"
+          >
+            <div className="w-full max-w-lg max-h-[90dvh] overflow-y-auto bg-[var(--lc-surface)] border border-[var(--lc-border-strong)] rounded-2xl p-5 shadow-2xl space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h3 className="font-display text-base font-bold text-[var(--lc-text)]">
+                    Saving Brand Media
+                  </h3>
+                  <p className="text-xs text-[var(--lc-text-muted)] mt-0.5 truncate">
+                    {mediaSaveDialog.brandName} · {mediaSaveDialog.completed} / {mediaSaveDialog.total}
+                  </p>
+                </div>
+                <span className="text-xs font-mono-tabular font-bold text-[var(--lc-accent-text)] shrink-0">
+                  {mediaSaveDialog.percent !== null ? `${mediaSaveDialog.percent}%` : ''}
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 text-xs text-[var(--lc-text)] font-medium min-w-0">
+                  {mediaSaveDialog.running && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--lc-accent-text)] shrink-0" />
+                  )}
+                  <span className="truncate">
+                    {mediaSaveDialog.stage}
+                    {mediaSaveDialog.currentFile ? ` ${mediaSaveDialog.currentFile}` : ''}
+                  </span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-[var(--lc-header)] overflow-hidden">
+                  {mediaSaveDialog.percent === null && mediaSaveDialog.running ? (
+                    <div className="h-full w-1/2 bg-[var(--lc-accent)] animate-pulse rounded-full" />
+                  ) : (
+                    <div
+                      className="h-full bg-[var(--lc-accent)] transition-all duration-150"
+                      style={{
+                        width: `${Math.min(100, Math.max(4, mediaSaveDialog.percent ?? 0))}%`,
+                      }}
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div className="max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                {mediaSaveDialog.items.map((it, idx) => (
+                  <div
+                    key={it.id}
+                    className="px-2.5 py-2 rounded-lg bg-[var(--lc-surface-alt)] border border-[var(--lc-border)] text-xs space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-[var(--lc-text)] font-medium">
+                        {idx + 1}. {it.name}
+                      </span>
+                      <span
+                        className={`text-[10px] font-semibold shrink-0 uppercase ${
+                          it.status === 'error'
+                            ? 'text-red-600 dark:text-red-300'
+                            : it.status === 'done'
+                              ? 'text-emerald-600 dark:text-emerald-300'
+                              : 'text-[var(--lc-text-subtle)]'
+                        }`}
+                      >
+                        {it.status === 'done'
+                          ? 'Saved'
+                          : it.status === 'error'
+                            ? 'Failed'
+                            : it.status}
+                      </span>
+                    </div>
+                    {it.error && (
+                      <div className="flex items-start gap-1.5 text-[11px] text-[var(--lc-danger-text)]">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>{it.error}</span>
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                {mediaSaveDialog.running ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      mediaCancelRequestedRef.current = true;
+                      void cancelAndroidVideoTranscode();
+                    }}
+                    className="px-3.5 py-2 text-xs font-semibold text-[var(--lc-text)] bg-[var(--lc-surface-alt)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded-lg"
+                  >
+                    Cancel
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setMediaSaveDialog(null)}
+                      className="px-3.5 py-2 text-xs font-semibold text-[var(--lc-text)] bg-[var(--lc-surface-alt)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded-lg"
+                    >
+                      Close
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSaving(true);
+                        void runMediaOperations(
+                          mediaSaveDialog.brandId,
+                          mediaSaveDialog.brandName,
+                          mediaDraft,
+                        ).finally(() => setSaving(false));
+                      }}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[var(--lc-accent)] hover:bg-[var(--lc-accent-hover)] rounded-lg"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Retry
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

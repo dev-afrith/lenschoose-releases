@@ -189,6 +189,50 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isParentBrandActive(brandId) {
+      return isValidId(brandId)
+        && exists(/databases/$(database)/documents/brands/$(brandId))
+        && get(/databases/$(database)/documents/brands/$(brandId)).data.isActive == true;
+    }
+
+    function isValidBrandMedia(data) {
+      return data.keys().hasAll([
+          'brandId', 'type', 'title', 'mimeType', 'sizeBytes',
+          'storageProvider', 'storagePath', 'sortOrder', 'isActive',
+          'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'brandId', 'type', 'title', 'mimeType', 'sizeBytes',
+          'width', 'height', 'durationSeconds',
+          'storageProvider', 'storagePath',
+          'sortOrder', 'isActive', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.brandId)
+        && data.type in ['image', 'video']
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && (
+          (data.type == 'image' && data.mimeType in ['image/webp', 'image/jpeg', 'image/png'] && data.sizeBytes >= 1 && data.sizeBytes <= 10485760)
+          || (data.type == 'video' && data.mimeType == 'video/mp4' && data.sizeBytes >= 1 && data.sizeBytes <= 52428800)
+        )
+        && (data.sizeBytes is int || data.sizeBytes is float)
+        && (!data.keys().hasAll(['width']) || ((data.width is int || data.width is float) && data.width >= 1 && data.width <= 16384))
+        && (!data.keys().hasAll(['height']) || ((data.height is int || data.height is float) && data.height >= 1 && data.height <= 16384))
+        && (!data.keys().hasAll(['durationSeconds']) || ((data.durationSeconds is int || data.durationSeconds is float) && data.durationSeconds >= 0 && data.durationSeconds <= 7200))
+        && data.storageProvider == 'backblaze-b2'
+        && data.storagePath is string
+        && data.storagePath.size() >= 1
+        && data.storagePath.size() <= 500
+        && (
+          (data.type == 'image' && data.storagePath.matches('^brand-media/' + data.brandId + '/images/[a-zA-Z0-9_\\-]+\\.(webp|jpg|png)$'))
+          || (data.type == 'video' && data.storagePath.matches('^brand-media/' + data.brandId + '/videos/[a-zA-Z0-9_\\-]+\\.mp4$'))
+        )
+        && (data.sortOrder is int || data.sortOrder is float) && data.sortOrder >= 0 && data.sortOrder <= 10000
+        && data.isActive is bool
+        && isValidId(data.createdBy)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
     match /users/{userId} {
       allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -305,6 +349,39 @@ service cloud.firestore {
         && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'baseCost', 'description', 'isActive', 'priorityOrder', 'updatedAt']);
 
       allow delete: if isValidId(brandId) && isAdmin();
+    }
+
+    match /brandMedia/{mediaId} {
+      allow get: if isValidId(mediaId) && (
+        isAdmin() || (
+          isApprovedStaff()
+          && resource.data.isActive == true
+          && isParentBrandActive(resource.data.brandId)
+        )
+      );
+      allow list: if isAdmin() || (
+        isApprovedStaff()
+        && resource.data.isActive == true
+        && isParentBrandActive(resource.data.brandId)
+      );
+
+      allow create: if isValidId(mediaId)
+        && isAdmin()
+        && isValidBrandMedia(incoming())
+        && exists(/databases/$(database)/documents/brands/$(incoming().brandId))
+        && incoming().createdBy == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isValidId(mediaId)
+        && isAdmin()
+        && isValidBrandMedia(incoming())
+        && incoming().brandId == existing().brandId
+        && incoming().createdBy == existing().createdBy
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+
+      allow delete: if isValidId(mediaId) && isAdmin();
     }
 
     match /benefitImages/{benefitId} {

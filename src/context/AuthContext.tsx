@@ -42,15 +42,20 @@ import {
   loadOfflineSnapshotAsync,
   saveOfflineSnapshot,
 } from '../lib/offlineCache';
+import { clearAllBrandMediaCache } from '../lib/brandMediaStorage';
 import {
   type ApprovalStatus,
   type BenefitImage,
   type Brand,
+  type BrandMediaItem,
+  type BrandMediaStorageProvider,
+  type BrandMediaType,
   type CoatingCategory,
   type CoatingVariation,
   DEFAULT_COATING_CATEGORIES,
   type LegacyCoatingKey,
   mergeWithDefaultCoatingCategories,
+  sortBrandMedia,
   sortBrandsByPriority,
   sortCoatingCategories,
   sortCoatingVariations,
@@ -69,6 +74,8 @@ interface AuthContextValue {
   setPreviewAsUser: (val: boolean) => void;
   brands: Brand[];
   activeBrands: Brand[];
+  brandMedia: BrandMediaItem[];
+  brandMediaByBrandId: Map<string, { images: BrandMediaItem[]; videos: BrandMediaItem[] }>;
   benefits: BenefitImage[];
   coatingCategories: CoatingCategory[];
   activeCoatingCategories: CoatingCategory[];
@@ -172,6 +179,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [showLastActive, setShowLastActive] = useState(true);
   const [previewAsUser, setPreviewAsUser] = useState(false);
   const [brands, setBrands] = useState<Brand[]>([]);
+  const [brandMedia, setBrandMedia] = useState<BrandMediaItem[]>([]);
   const [benefits, setBenefits] = useState<BenefitImage[]>([]);
   const [coatingCategories, setCoatingCategories] = useState<CoatingCategory[]>(DEFAULT_COATING_CATEGORIES);
   const [coatingVariations, setCoatingVariations] = useState<CoatingVariation[]>([]);
@@ -309,11 +317,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       setAuthError(null);
       if (!firebaseUser) {
+        clearAllBrandMediaCache();
         setUser(null);
         setIsActualAdmin(false);
         setApprovalStatus(null);
         setPreviewAsUser(false);
         setBrands([]);
+        setBrandMedia([]);
         setBenefits([]);
         setCoatingCategories(DEFAULT_COATING_CATEGORIES);
         setCoatingVariations([]);
@@ -436,7 +446,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (!isActualAdmin && approvalStatus !== 'approved') {
+      clearAllBrandMediaCache();
       setBrands([]);
+      setBrandMedia([]);
       setBenefits([]);
       setCoatingCategories(DEFAULT_COATING_CATEGORIES);
       setCoatingVariations([]);
@@ -498,6 +510,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    let lastActiveBrandKey = '';
     const unsubBrands = onSnapshot(
       brandsQuery,
       (snapshot) => {
@@ -529,6 +542,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setTimeout(() => setSyncNotice(null), 3500);
         }
         setBrands(sorted);
+        if (!isActualAdmin) {
+          const nextIds = sorted.filter((b) => b.isActive).map((b) => b.id);
+          const nextKey = nextIds.join(',');
+          if (nextKey !== lastActiveBrandKey) {
+            lastActiveBrandKey = nextKey;
+            subscribeBrandMedia(nextIds);
+          }
+        }
         brandsLoaded = true;
         checkLoaded();
         if (!snapshot.metadata.fromCache && sorted.length > 0) {
@@ -705,11 +726,126 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       },
     );
 
+    let unsubBrandMedia: () => void = () => {};
+    let currentMediaUnsubList: (() => void)[] = [];
+    const clearMediaSubs = () => {
+      for (const fn of currentMediaUnsubList) fn();
+      currentMediaUnsubList = [];
+    };
+
+    const subscribeBrandMedia = (activeBrandIds: string[]) => {
+      clearMediaSubs();
+      if (isActualAdmin) {
+        const q = query(collection(db, 'brandMedia'));
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            setBrandMedia(
+              sortBrandMedia(
+                snapshot.docs.map((d) => {
+                  const data = d.data();
+                  return {
+                    id: d.id,
+                    brandId: String(data.brandId ?? ''),
+                    type: (data.type === 'video' ? 'video' : 'image') as BrandMediaType,
+                    title: String(data.title ?? ''),
+                    mimeType: String(data.mimeType ?? ''),
+                    sizeBytes: Number(data.sizeBytes ?? 0),
+                    width: typeof data.width === 'number' ? data.width : undefined,
+                    height: typeof data.height === 'number' ? data.height : undefined,
+                    durationSeconds:
+                      typeof data.durationSeconds === 'number' ? data.durationSeconds : undefined,
+                    storageProvider: (data.storageProvider as BrandMediaStorageProvider) || 'local-test',
+                    storagePath: String(data.storagePath ?? ''),
+                    downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : undefined,
+                    thumbnailUrl: typeof data.thumbnailUrl === 'string' ? data.thumbnailUrl : undefined,
+                    sortOrder: Number(data.sortOrder ?? 0),
+                    isActive: Boolean(data.isActive),
+                    createdBy: String(data.createdBy ?? ''),
+                    createdAt: data.createdAt,
+                    updatedAt: data.updatedAt,
+                  };
+                }),
+              ),
+            );
+          },
+          () => setBrandMedia([]),
+        );
+        currentMediaUnsubList.push(unsub);
+        return;
+      }
+
+      if (activeBrandIds.length === 0) {
+        setBrandMedia([]);
+        return;
+      }
+
+      // Brand-scoped listeners (max 30 IDs per Firestore 'in' filter) so server-side
+      // `allow list` parent-brand check never triggers permission-denied for staff.
+      const chunkMap = new Map<number, BrandMediaItem[]>();
+      const emitMerged = () => {
+        const merged: BrandMediaItem[] = [];
+        for (const items of chunkMap.values()) merged.push(...items);
+        setBrandMedia(sortBrandMedia(merged));
+      };
+      for (let i = 0; i < activeBrandIds.length; i += 30) {
+        const chunkIdx = i / 30;
+        const chunk = activeBrandIds.slice(i, i + 30);
+        const q = query(
+          collection(db, 'brandMedia'),
+          where('brandId', 'in', chunk),
+          where('isActive', '==', true),
+        );
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            chunkMap.set(
+              chunkIdx,
+              snapshot.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  brandId: String(data.brandId ?? ''),
+                  type: (data.type === 'video' ? 'video' : 'image') as BrandMediaType,
+                  title: String(data.title ?? ''),
+                  mimeType: String(data.mimeType ?? ''),
+                  sizeBytes: Number(data.sizeBytes ?? 0),
+                  width: typeof data.width === 'number' ? data.width : undefined,
+                  height: typeof data.height === 'number' ? data.height : undefined,
+                  durationSeconds:
+                    typeof data.durationSeconds === 'number' ? data.durationSeconds : undefined,
+                  storageProvider: (data.storageProvider as BrandMediaStorageProvider) || 'local-test',
+                  storagePath: String(data.storagePath ?? ''),
+                  downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : undefined,
+                  thumbnailUrl: typeof data.thumbnailUrl === 'string' ? data.thumbnailUrl : undefined,
+                  sortOrder: Number(data.sortOrder ?? 0),
+                  isActive: Boolean(data.isActive),
+                  createdBy: String(data.createdBy ?? ''),
+                  createdAt: data.createdAt,
+                  updatedAt: data.updatedAt,
+                };
+              }),
+            );
+            emitMerged();
+          },
+          () => {
+            chunkMap.delete(chunkIdx);
+            emitMerged();
+          },
+        );
+        currentMediaUnsubList.push(unsub);
+      }
+    };
+
+    subscribeBrandMedia(brandsRef.current.filter((b) => b.isActive).map((b) => b.id));
+    unsubBrandMedia = clearMediaSubs;
+
     return () => {
       unsubBrands();
       unsubBenefits();
       unsubCategories();
       unsubVariations();
+      unsubBrandMedia();
     };
   }, [authReady, user, isActualAdmin, approvalStatus]);
 
@@ -1126,6 +1262,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     [],
   );
 
+  const brandMediaByBrandId = useMemo(() => {
+    const map = new Map<string, { images: BrandMediaItem[]; videos: BrandMediaItem[] }>();
+    const activeBrandIds = new Set(brands.filter((b) => b.isActive).map((b) => b.id));
+    const isLocalTestHost =
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
+    for (const item of brandMedia) {
+      if (!item.brandId || !item.isActive) continue;
+      if (!isActualAdmin && !activeBrandIds.has(item.brandId)) continue;
+      // Never expose device-local test references to production staff devices
+      if (item.storageProvider !== 'backblaze-b2' && !isLocalTestHost) continue;
+      let bucket = map.get(item.brandId);
+      if (!bucket) {
+        bucket = { images: [], videos: [] };
+        map.set(item.brandId, bucket);
+      }
+      if (item.type === 'image') bucket.images.push(item);
+      else bucket.videos.push(item);
+    }
+    return map;
+  }, [brandMedia, brands, isActualAdmin]);
+
   const value: AuthContextValue = {
     user,
     authReady,
@@ -1136,6 +1294,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setPreviewAsUser,
     brands,
     activeBrands,
+    brandMedia,
+    brandMediaByBrandId,
     benefits,
     coatingCategories,
     activeCoatingCategories,

@@ -566,6 +566,7 @@ function LensChooseShell({
                   session={calculatorSession}
                   setSession={setCalculatorSession}
                   onOpenBenefits={(tab) => selectRootTab(tab)}
+                  registerBackHandler={registerBackHandler}
                 />
               )}
 

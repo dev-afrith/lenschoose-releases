@@ -1,5 +1,5 @@
-import { collection, doc, getDoc, onSnapshot, query, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
-import { Check, ChevronDown, Info, KeyRound, Search, ShieldCheck, Users, UserCheck, X } from 'lucide-react';
+import { collection, doc, onSnapshot, query, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
+import { Check, ChevronDown, Info, Search, ShieldCheck, Users, UserCheck, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
@@ -16,7 +16,6 @@ import type { AdminRecord, ApprovalStatus, AppSection, UserProfile, UserRole } f
 import { SettingsPage } from './SettingsPage';
 import type { TutorialMode } from './TutorialOverlay';
 import { UserAvatar } from './UserAvatar';
-import { hashAdminPasscode } from '../lib/passcodeCrypto';
 
 function formatDate(timestamp: unknown): string {
   if (!timestamp) return 'Not available';
@@ -69,11 +68,6 @@ export function AdminSettings(props: AdminSettingsProps) {
   } = useAuth();
   const { confirmAsync } = useConfirm();
 
-  const [newPasscode, setNewPasscode] = useState('');
-  const [confirmPasscode, setConfirmPasscode] = useState('');
-  const [passcodeStatus, setPasscodeStatus] = useState<string | null>(null);
-  const [hasStoredPasscode, setHasStoredPasscode] = useState(false);
-
   const [grantUid, setGrantUid] = useState('');
   const [grantEmail, setGrantEmail] = useState('');
   const [grantStatus, setGrantStatus] = useState<string | null>(null);
@@ -89,9 +83,6 @@ export function AdminSettings(props: AdminSettingsProps) {
 
   useEffect(() => {
     if (!isActualAdmin) return;
-    getDoc(doc(db, 'adminSettings', 'security'))
-      .then((snap) => setHasStoredPasscode(snap.exists()))
-      .catch(() => setHasStoredPasscode(false));
 
     const unsubUsers = onSnapshot(
       query(collection(db, 'users')),
@@ -186,47 +177,6 @@ export function AdminSettings(props: AdminSettingsProps) {
       </div>
     );
   }
-
-  const handleSavePasscode = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user) return;
-    setPasscodeStatus(null);
-
-    if (newPasscode.length < 8 || !/[a-zA-Z]/.test(newPasscode) || !/[0-9]/.test(newPasscode)) {
-      setPasscodeStatus('Passcode must be at least 8 characters and include both letters and numbers.');
-      return;
-    }
-    if (newPasscode !== confirmPasscode) {
-      setPasscodeStatus('Passcodes do not match.');
-      return;
-    }
-
-    await confirmAsync({
-      title: 'Change Admin Passcode?',
-      message: 'Are you sure you want to update the administrator security passcode?',
-      confirmLabel: 'Save Passcode',
-      variant: 'default',
-      icon: 'shield',
-      onConfirm: async () => {
-        try {
-          const digest = await hashAdminPasscode(newPasscode);
-          await setDoc(doc(db, 'adminSettings', 'security'), {
-            passcodeHash: digest,
-            algorithm: 'pbkdf2_sha256',
-            updatedBy: user.uid,
-            updatedAt: serverTimestamp(),
-          });
-          setHasStoredPasscode(true);
-          setNewPasscode('');
-          setConfirmPasscode('');
-          setPasscodeStatus('Admin passcode updated securely.');
-        } catch (error) {
-          handleFirestoreError(error, OperationType.WRITE, 'adminSettings/security');
-          throw error;
-        }
-      },
-    });
-  };
 
   const handleGrantAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -386,59 +336,7 @@ export function AdminSettings(props: AdminSettingsProps) {
         ? 'bg-[var(--lc-warn-bg)] text-[var(--lc-warn-text)] border-[var(--lc-warn-border)]'
         : 'bg-[var(--lc-danger-bg)] text-[var(--lc-danger-text)] border-[var(--lc-danger-border)]';
 
-  const renderAdminSubpage = (subpage: 'staff' | 'passcode' | 'authorize-admin') => {
-    if (subpage === 'passcode') {
-      return (
-        <form
-          onSubmit={(e) => void handleSavePasscode(e)}
-          className="bg-[var(--lc-surface)] border border-[var(--lc-border)] rounded-2xl p-5 space-y-4 shadow-sm"
-        >
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-base font-semibold text-[var(--lc-text)]">
-              <KeyRound className="w-4 h-4 text-[var(--lc-accent-text)]" />
-              <span>Admin Passcode</span>
-            </div>
-            {hasStoredPasscode && (
-              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/30">
-                Set
-              </span>
-            )}
-          </div>
-          <p className="text-xs text-[var(--lc-text-subtle)]">
-            Secondary UI lock hashed with salted PBKDF2-SHA256.
-          </p>
-
-          <div className="space-y-2.5">
-            <input
-              type="password"
-              value={newPasscode}
-              onChange={(e) => setNewPasscode(e.target.value)}
-              placeholder="New Passcode (min 6 chars)"
-              className="w-full h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
-            />
-            <input
-              type="password"
-              value={confirmPasscode}
-              onChange={(e) => setConfirmPasscode(e.target.value)}
-              placeholder="Confirm Passcode"
-              className="w-full h-10 px-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm text-[var(--lc-text)] placeholder:text-[var(--lc-text-subtle)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
-            />
-          </div>
-
-          {passcodeStatus && (
-            <p className="text-xs font-medium text-[var(--lc-accent-text)]">{passcodeStatus}</p>
-          )}
-
-          <button
-            type="submit"
-            className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-[var(--lc-accent)] hover:bg-[var(--lc-accent-hover)] rounded-xl transition-colors"
-          >
-            Save Passcode
-          </button>
-        </form>
-      );
-    }
-
+  const renderAdminSubpage = (subpage: 'staff' | 'authorize-admin') => {
     if (subpage === 'authorize-admin') {
       return (
         <form

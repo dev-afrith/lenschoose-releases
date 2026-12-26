@@ -5,7 +5,6 @@ import {
   BookOpen,
   ChevronRight,
   Eye,
-  KeyRound,
   Layers,
   ListOrdered,
   LogOut,
@@ -49,7 +48,6 @@ export type SettingsSubpage =
   | 'notifications'
   | 'tutorial'
   | 'staff'
-  | 'passcode'
   | 'authorize-admin'
   | 'priority'
   | 'updates'
@@ -66,7 +64,7 @@ interface SettingsPageProps {
   onRequestSignOut?: () => void;
   registerBackHandler?: (handler: (() => Promise<boolean>) | null) => void;
   staffCount?: number;
-  renderAdminSubpage?: (subpage: 'staff' | 'passcode' | 'authorize-admin') => React.ReactNode;
+  renderAdminSubpage?: (subpage: 'staff' | 'authorize-admin') => React.ReactNode;
 }
 
 function SettingsRow({
@@ -277,7 +275,7 @@ export function SettingsPage({
 
   // Guard admin-only subpages by actual admin authorization
   if (
-    (subpage === 'staff' || subpage === 'passcode' || subpage === 'authorize-admin' || subpage === 'priority') &&
+    (subpage === 'staff' || subpage === 'authorize-admin' || subpage === 'priority') &&
     !isAdminMode
   ) {
     setSubpage('menu');
@@ -291,7 +289,6 @@ export function SettingsPage({
       notifications: 'Notification Preferences',
       tutorial: 'App Tutorial',
       staff: 'Staff Management',
-      passcode: 'Admin Passcode',
       'authorize-admin': 'Authorize Admin',
       priority: 'Manage Lens Priority',
       updates: 'Version & Updates',
@@ -443,8 +440,8 @@ export function SettingsPage({
             />
             <SettingsRow
               icon={BookOpen}
-              title="What's New — v1.1.10"
-              subtitle="Coating Management 2.0, brand pricing, swipe & drag-to-reorder"
+              title="What's New — v1.1.12"
+              subtitle="Brand Media, smoother image zoom, and tablet improvements"
               onClick={() => onReplayTutorial?.('whats-new')}
             />
             <SettingsRow
@@ -456,7 +453,7 @@ export function SettingsPage({
           </div>
         )}
 
-        {(subpage === 'staff' || subpage === 'passcode' || subpage === 'authorize-admin') &&
+        {(subpage === 'staff' || subpage === 'authorize-admin') &&
           isAdminMode &&
           renderAdminSubpage?.(subpage)}
 
@@ -660,11 +657,6 @@ export function SettingsPage({
               title="Staff Management"
               subtitle={typeof staffCount === 'number' ? `${staffCount} registered accounts` : undefined}
               onClick={() => setSubpage('staff')}
-            />
-            <SettingsRow
-              icon={KeyRound}
-              title="Admin Passcode"
-              onClick={() => setSubpage('passcode')}
             />
             <SettingsRow
               icon={ShieldCheck}
