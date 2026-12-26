@@ -1,0 +1,173 @@
+name: Scheduled Production Release (v1.1.12)
+
+on:
+  schedule:
+    # Primary schedule: 27 December 2026 at 02:30 UTC (08:00 AM IST)
+    - cron: '30 2 27 12 *'
+    # Bounded fallback retries on 27 December 2026 in case GitHub Actions cron is delayed
+    - cron: '0 3,4,5 27 12 *'
+  workflow_dispatch:
+    inputs:
+      allow_early_for_recovery:
+        description: 'Only set true if recovering after the scheduled time has already passed'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: scheduled-release-v1.1.12
+  cancel-in-progress: false
+
+jobs:
+  publish-and-notify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce one-time schedule & date guard
+        id: guard
+        run: |
+          set -euo pipefail
+          NOW_EPOCH=$(date -u +%s)
+          TARGET_EPOCH=$(date -u -d '2026-12-27T02:30:00Z' +%s)
+          UTC_DATE=$(date -u +%Y-%m-%d)
+
+          echo "Current UTC time: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "Target UTC time:  2026-12-27T02:30:00Z"
+
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            if [ "${UTC_DATE}" != "2026-12-27" ]; then
+              echo "Skipping: scheduled cron only runs on 2026-12-27 (got ${UTC_DATE})."
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if [ "${NOW_EPOCH}" -lt "${TARGET_EPOCH}" ]; then
+            echo "Blocking: current UTC time is before 2026-12-27T02:30:00Z (08:00 AM IST)."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify draft release, publish, and send update notification
+        if: steps.guard.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKER_URL: ${{ secrets.FCM_WORKER_URL }}
+          RELEASE_TRIGGER_SECRET: ${{ secrets.RELEASE_TRIGGER_SECRET }}
+          TARGET_TAG: v1.1.12
+          EXPECTED_VERSION_NAME: '1.1.12'
+          EXPECTED_VERSION_CODE: '15'
+        run: |
+          set -euo pipefail
+
+          # 1. Retrieve release for exact tag v1.1.12
+          REL_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TARGET_TAG}" || true)
+
+          if [ -z "${REL_JSON}" ] || [ "$(echo "${REL_JSON}" | jq -r '.id // empty')" = "" ]; then
+            # Draft releases are not returned by /releases/tags/{tag}; list releases instead
+            REL_JSON=$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases?per_page=20" | \
+              jq -c --arg tag "${TARGET_TAG}" '.[] | select(.tag_name == $tag)' | head -n 1)
+          fi
+
+          REL_ID=$(echo "${REL_JSON}" | jq -r '.id // empty')
+          if [ -z "${REL_ID}" ]; then
+            echo "Release ${TARGET_TAG} not found."
+            exit 1
+          fi
+
+          IS_DRAFT=$(echo "${REL_JSON}" | jq -r '.draft')
+          UPLOAD_URL_TMPL=$(echo "${REL_JSON}" | jq -r '.upload_url' | sed 's/{?name,label}$//')
+
+          # 2. Verify required assets exist on the release
+          ASSET_NAMES=$(echo "${REL_JSON}" | jq -r '.assets[].name')
+          for required in "LensChoose-v1.1.12.apk" "LensChoose-v1.1.12.apk.sha256" "version.json"; do
+            if ! echo "${ASSET_NAMES}" | grep -qx "${required}"; then
+              echo "Missing required release asset: ${required}"
+              exit 1
+            fi
+          done
+
+          # 3. Publish only if still in draft status
+          if [ "${IS_DRAFT}" = "true" ]; then
+            echo "Publishing draft release ${TARGET_TAG} (id=${REL_ID})..."
+            curl -fsSL -X PATCH \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${REL_ID}" \
+              -d '{"draft":false,"prerelease":false,"make_latest":"true"}' > /dev/null
+          else
+            echo "Release ${TARGET_TAG} is already published."
+          fi
+
+          # 4. Re-fetch published release and verify public state + APK download
+          PUB_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${REL_ID}")
+
+          if [ "$(echo "${PUB_JSON}" | jq -r '.draft')" != "false" ] || \
+             [ "$(echo "${PUB_JSON}" | jq -r '.prerelease')" != "false" ]; then
+            echo "Release verification failed: still draft or prerelease."
+            exit 1
+          fi
+
+          APK_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TARGET_TAG}/LensChoose-v1.1.12.apk"
+          VJSON_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TARGET_TAG}/version.json"
+
+          # Wait briefly for CDN propagation
+          VERIFIED_VJSON=""
+          for i in 1 2 3 4 5 6; do
+            if VERIFIED_VJSON=$(curl -fsSL "${VJSON_URL}" 2>/dev/null); then
+              break
+            fi
+            sleep 5
+          done
+          if [ -z "${VERIFIED_VJSON}" ]; then
+            echo "Published version.json is not downloadable yet."
+            exit 1
+          fi
+
+          SHA256=$(echo "${VERIFIED_VJSON}" | jq -r '.sha256')
+          curl -fsSLI "${APK_URL}" > /dev/null
+
+          # 5. Persistent release-version deduplication using marker asset on the release
+          NOTIF_MARKER="release-notified-v1.1.12.txt"
+          if echo "${PUB_JSON}" | jq -r '.assets[].name' | grep -qx "${NOTIF_MARKER}"; then
+            echo "Notification marker ${NOTIF_MARKER} already present; skipping duplicate notification."
+            exit 0
+          fi
+
+          if [ -z "${WORKER_URL}" ] || [ -z "${RELEASE_TRIGGER_SECRET}" ]; then
+            echo "FCM_WORKER_URL or RELEASE_TRIGGER_SECRET secret missing."
+            exit 1
+          fi
+
+          # 6. Trigger release notification Worker & verify response
+          RESP=$(curl -fsSL -X POST "${WORKER_URL}/release-notify" \
+            -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "{\"versionName\":\"${EXPECTED_VERSION_NAME}\",\"versionCode\":${EXPECTED_VERSION_CODE},\"sha256\":\"${SHA256}\",\"releaseUrl\":\"${APK_URL}\",\"title\":\"New Update Available — v1.1.12\",\"message\":\"Explore brand images and videos, smoother image zoom, improved tablet experience and more. Update LensChoose to enjoy the latest improvements.\"}")
+
+          echo "Worker response: ${RESP}"
+          if [ "$(echo "${RESP}" | jq -r '.ok // false')" != "true" ]; then
+            echo "Notification Worker did not confirm ok=true; marker not written so recovery rerun can retry."
+            exit 1
+          fi
+
+          # 7. Record persistent deduplication marker asset on the GitHub release
+          printf "notified_at_utc=%s\nversion=%s\nversion_code=%s\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${EXPECTED_VERSION_NAME}" "${EXPECTED_VERSION_CODE}" > "/tmp/${NOTIF_MARKER}"
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Content-Type: text/plain" \
+            "${UPLOAD_URL_TMPL}?name=${NOTIF_MARKER}" \
+            --data-binary "@/tmp/${NOTIF_MARKER}" > /dev/null
+          echo "Recorded persistent notification marker ${NOTIF_MARKER}."
