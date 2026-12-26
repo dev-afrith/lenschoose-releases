@@ -3,6 +3,11 @@ import {
   recoverStaffRegistration,
   type AuthRegistrationCandidate,
 } from './registration-recovery';
+import {
+  type EligibleUserRecord,
+  type FcmDeliveryOutcome,
+  runOccasionNotificationSweep,
+} from './occasion-scheduler';
 
 const KRISHNA_LOGO_URL = 'https://lenschoose-notifications.afrith15.workers.dev/krishna-logo.png';
 
@@ -941,12 +946,236 @@ async function checkRateLimitAndDedup(callerUid: string, notificationId: string)
   return null;
 }
 
+async function firestoreListUsersForOccasions(
+  env: Env,
+  accessToken: string,
+): Promise<EligibleUserRecord[]> {
+  const users: EligibleUserRecord[] = [];
+  let pageToken = '';
+  for (let page = 0; page < 10; page++) {
+    const qs = new URLSearchParams({ pageSize: '100' });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/${env.FIREBASE_DATABASE_ID || '(default)'}/documents/users?${qs.toString()}`;
+    const res = await fetchWithTransientRetry(url, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (!res.ok) {
+      throw new Error(`Firestore list users failed (${res.status})`);
+    }
+    const data = (await res.json()) as {
+      documents?: {
+        name: string;
+        fields?: Record<string, { stringValue?: string; booleanValue?: boolean }>;
+      }[];
+      nextPageToken?: string;
+    };
+    for (const doc of data.documents ?? []) {
+      const uid = doc.name.split('/').pop() || '';
+      if (!uid) continue;
+      const f = doc.fields ?? {};
+      users.push({
+        uid,
+        displayName: (f.displayName?.stringValue || 'Staff').slice(0, 120),
+        email: (f.email?.stringValue || '').slice(0, 200),
+        photoURL: f.photoURL?.stringValue || '',
+        isAdmin: f.role?.stringValue === 'admin',
+        approvalStatus: f.approvalStatus?.stringValue,
+        disabled: f.disabled?.booleanValue === true,
+      });
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return users;
+}
+
+async function runOccasionNotifications(env: Env, scheduledTime: number): Promise<void> {
+  let cachedAccessToken: string | null = null;
+  const ensureToken = async (): Promise<string> => {
+    if (!cachedAccessToken) {
+      cachedAccessToken = await getGoogleAccessToken(env);
+    }
+    return cachedAccessToken;
+  };
+
+  const result = await runOccasionNotificationSweep({
+    scheduledTimeMs: scheduledTime,
+    deps: {
+      listAdminUids: async () => {
+        const tok = await ensureToken();
+        const docs = await firestoreListCollectionIds(env, tok, 'admins');
+        return docs.map((d) => d.id).filter(Boolean);
+      },
+      listUsers: async () => {
+        const tok = await ensureToken();
+        return firestoreListUsersForOccasions(env, tok);
+      },
+      hasTombstone: async (uid) => {
+        const tok = await ensureToken();
+        const snap = await firestoreGetDoc(
+          env,
+          tok,
+          `staffRegistrationTombstones/${encodeURIComponent(uid)}`,
+        );
+        return snap.exists;
+      },
+      listUserFcmTokens: async (uid) => {
+        const tok = await ensureToken();
+        const list = await firestoreListFcmTokens(env, tok, uid);
+        return list.map((t, idx) => ({
+          tokenId: `tok_${idx}`,
+          token: t.token,
+          appVersionCode: t.appVersionCode,
+        }));
+      },
+      claimDeliveryLedger: async (occasion, nowIso) => {
+        const tok = await ensureToken();
+        try {
+          await firestoreCommit(env, tok, [
+            {
+              update: {
+                name: firestoreDocumentName(env, `occasionDeliveries/${occasion.notificationId}`),
+                fields: {
+                  notificationId: { stringValue: occasion.notificationId },
+                  occasionId: { stringValue: occasion.id },
+                  date: { stringValue: occasion.date },
+                  status: { stringValue: 'claimed' },
+                  claimedAt: { timestampValue: nowIso },
+                },
+              },
+              currentDocument: { exists: false },
+            },
+          ]);
+          return true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Precondition failed (409 / ALREADY_EXISTS) means another run already claimed this occasion
+          if (msg.includes('ALREADY_EXISTS') || msg.includes('409') || msg.includes('already exists')) {
+            return false;
+          }
+          throw err;
+        }
+      },
+      saveNotificationRecord: async (occasion, recipients, nowIso) => {
+        const tok = await ensureToken();
+        const recipientUids = recipients.map((r) => r.uid).slice(0, 500);
+        const writes: Record<string, unknown>[] = [
+          {
+            update: {
+              name: firestoreDocumentName(env, `notifications/${occasion.notificationId}`),
+              fields: {
+                title: { stringValue: occasion.title.slice(0, 120) },
+                message: { stringValue: occasion.message.slice(0, 2000) },
+                senderUid: { stringValue: 'system_occasions' },
+                senderName: { stringValue: 'LensChoose' },
+                senderEmail: { stringValue: 'system@lenschoose.app' },
+                targetType: { stringValue: 'all' },
+                recipientUids: {
+                  arrayValue: { values: recipientUids.map((u) => ({ stringValue: u })) },
+                },
+                recipientCount: { integerValue: String(recipientUids.length) },
+                type: { stringValue: 'notification' },
+                createdAt: { timestampValue: nowIso },
+              },
+            },
+            currentDocument: { exists: false },
+          },
+        ];
+        // Add recipient tracking docs in safe batches (max 400 per commit)
+        for (const r of recipients.slice(0, 500)) {
+          writes.push({
+            update: {
+              name: firestoreDocumentName(
+                env,
+                `notifications/${occasion.notificationId}/recipients/${r.uid}`,
+              ),
+              fields: {
+                uid: { stringValue: r.uid },
+                displayName: { stringValue: (r.displayName || 'Staff').slice(0, 120) },
+                email: { stringValue: (r.email || '').slice(0, 200) },
+                ...(r.photoURL ? { photoURL: { stringValue: r.photoURL.slice(0, 2000) } } : {}),
+                read: { booleanValue: false },
+                readAt: { nullValue: null },
+                createdAt: { timestampValue: nowIso },
+              },
+            },
+            currentDocument: { exists: false },
+          });
+        }
+        for (let i = 0; i < writes.length; i += 400) {
+          await firestoreCommit(env, tok, writes.slice(i, i + 400));
+        }
+      },
+      finalizeDeliveryLedger: async (notificationId, stats, nowIso) => {
+        const tok = await ensureToken();
+        await firestoreCommit(env, tok, [
+          {
+            update: {
+              name: firestoreDocumentName(env, `occasionDeliveries/${notificationId}`),
+              fields: {
+                notificationId: { stringValue: notificationId },
+                occasionId: { stringValue: stats.occasionId },
+                date: { stringValue: stats.date },
+                status: { stringValue: 'completed' },
+                eligibleUserCount: { integerValue: String(stats.eligibleUserCount) },
+                excludedUserCount: { integerValue: String(stats.excludedUserCount) },
+                uniqueTokenCount: { integerValue: String(stats.uniqueTokenCount) },
+                duplicateTokenCount: { integerValue: String(stats.duplicateTokenCount) },
+                sentCount: { integerValue: String(stats.sentCount) },
+                invalidTokenCount: { integerValue: String(stats.invalidTokenCount) },
+                transientFailureCount: { integerValue: String(stats.transientFailureCount) },
+                ambiguousCount: { integerValue: String(stats.ambiguousCount) },
+                completedAt: { timestampValue: nowIso },
+              },
+            },
+          },
+        ]);
+      },
+      sendFcm: async ({ token, title, body, notificationId, appVersionCode }) => {
+        const tok = await ensureToken();
+        const raw = await sendFcmMessage(
+          env,
+          tok,
+          token,
+          title,
+          body,
+          { notificationId, type: 'notification' },
+          appVersionCode,
+        );
+        const mapped: FcmDeliveryOutcome =
+          raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';
+        return mapped;
+      },
+    },
+  });
+
+  if (result.skippedProvisional.length > 0) {
+    console.warn(
+      'Skipped provisional/unconfirmed occasion(s):',
+      JSON.stringify(result.skippedProvisional),
+    );
+  }
+  if (result.matchedConfirmed.length > 0) {
+    console.log('Occasion notification sweep result:', JSON.stringify(result));
+  }
+}
+
 export default {
   async scheduled(
     controller: ScheduledControllerLike,
     env: Env,
     context: ExecutionContextLike,
   ): Promise<void> {
+    if (controller.cron === '30 2 * * *') {
+      context.waitUntil(
+        runOccasionNotifications(env, controller.scheduledTime).catch((error) => {
+          console.error('Scheduled occasion notifications failed.', error);
+          throw error;
+        }),
+      );
+      return;
+    }
+
     context.waitUntil(
       runRegistrationRecovery(env, controller.scheduledTime).catch((error) => {
         console.error('Scheduled staff registration recovery failed; next cron run will retry.', error);

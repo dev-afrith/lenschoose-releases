@@ -1,0 +1,251 @@
+/**
+ * Pure, testable, durable idempotent scheduler for LensChoose Festival &
+ * Special Occasion bilingual push notifications.
+ *
+ * Guarantees:
+ * - Zero Firestore reads & zero FCM sends on days with no confirmed occasion.
+ * - Never sends on provisional / unconfirmed moon-sighting dates.
+ * - Durable server-side idempotency via atomic create-only claim on
+ *   `occasionDeliveries/{notificationId}`.
+ * - Re-checks recipient eligibility live (active admins, approved staff, legacy
+ *   staff without approvalStatus); excludes pending, rejected, revoked, disabled,
+ *   deleted, and tombstoned users.
+ * - Deduplicates identical FCM tokens while supporting multiple devices per user.
+ * - Never blindly retries ambiguous FCM responses.
+ */
+
+import {
+  type AnnualOccasionDate,
+  getIstDateString,
+  resolveOccasionsForDate,
+  type ResolvedOccasion,
+} from './occasion-calendar';
+
+export type FcmDeliveryOutcome = 'sent' | 'invalid' | 'transient' | 'ambiguous';
+
+export interface EligibleUserRecord {
+  uid: string;
+  displayName: string;
+  email: string;
+  photoURL?: string;
+  isAdmin: boolean;
+  approvalStatus?: string;
+  disabled?: boolean;
+  deleted?: boolean;
+}
+
+export interface UserFcmToken {
+  tokenId: string;
+  token: string;
+  appVersionCode?: number;
+}
+
+export interface OccasionSweepDeps {
+  listAdminUids: () => Promise<string[]>;
+  listUsers: () => Promise<EligibleUserRecord[]>;
+  hasTombstone: (uid: string) => Promise<boolean>;
+  listUserFcmTokens: (uid: string) => Promise<UserFcmToken[]>;
+  claimDeliveryLedger: (occasion: ResolvedOccasion, nowIso: string) => Promise<boolean>;
+  saveNotificationRecord: (
+    occasion: ResolvedOccasion,
+    recipients: EligibleUserRecord[],
+    nowIso: string,
+  ) => Promise<void>;
+  finalizeDeliveryLedger: (
+    occasionId: string,
+    stats: OccasionDeliveryStats,
+    nowIso: string,
+  ) => Promise<void>;
+  sendFcm: (params: {
+    token: string;
+    title: string;
+    body: string;
+    notificationId: string;
+    occasionId: string;
+    appVersionCode?: number;
+  }) => Promise<FcmDeliveryOutcome>;
+}
+
+export interface OccasionDeliveryStats {
+  notificationId: string;
+  occasionId: string;
+  date: string;
+  eligibleUserCount: number;
+  excludedUserCount: number;
+  uniqueTokenCount: number;
+  duplicateTokenCount: number;
+  sentCount: number;
+  invalidTokenCount: number;
+  transientFailureCount: number;
+  ambiguousCount: number;
+  skippedAlreadyClaimed: boolean;
+}
+
+export interface OccasionSweepResult {
+  istDate: string;
+  dryRun: boolean;
+  matchedConfirmed: string[];
+  skippedProvisional: { notificationId: string; source: string; note?: string }[];
+  deliveries: OccasionDeliveryStats[];
+}
+
+export function isRecipientEligible(
+  user: EligibleUserRecord,
+  adminUidSet: Set<string>,
+  isTombstoned: boolean,
+): boolean {
+  if (!user.uid || user.deleted || user.disabled || isTombstoned) {
+    return false;
+  }
+  if (adminUidSet.has(user.uid) || user.isAdmin) {
+    return true;
+  }
+  // Matches existing production policy: legacy profiles without approvalStatus remain approved.
+  if (!user.approvalStatus) {
+    return true;
+  }
+  return user.approvalStatus === 'approved';
+}
+
+export async function runOccasionNotificationSweep(params: {
+  scheduledTimeMs: number;
+  deps: OccasionSweepDeps;
+  annualMap?: Record<number, AnnualOccasionDate[]>;
+  dryRun?: boolean;
+  maxTransientRetries?: number;
+  overrideIstDate?: string;
+}): Promise<OccasionSweepResult> {
+  const {
+    scheduledTimeMs,
+    deps,
+    annualMap,
+    dryRun = false,
+    maxTransientRetries = 1,
+    overrideIstDate,
+  } = params;
+
+  const istDate = overrideIstDate || getIstDateString(scheduledTimeMs);
+  const { confirmed, provisional } = resolveOccasionsForDate(istDate, annualMap);
+
+  const result: OccasionSweepResult = {
+    istDate,
+    dryRun,
+    matchedConfirmed: confirmed.map((o) => o.notificationId),
+    skippedProvisional: provisional.map((o) => ({
+      notificationId: o.notificationId,
+      source: o.source,
+      note: o.note,
+    })),
+    deliveries: [],
+  };
+
+  // Immediate zero-read, zero-FCM exit on days without a confirmed occasion
+  if (confirmed.length === 0) {
+    return result;
+  }
+
+  const nowIso = new Date(scheduledTimeMs).toISOString();
+
+  // Fetch & evaluate recipient eligibility ONCE per scheduled run
+  const adminUids = await deps.listAdminUids();
+  const adminUidSet = new Set(adminUids);
+  const allUsers = await deps.listUsers();
+  const eligibleUsers: EligibleUserRecord[] = [];
+  let excludedUserCount = 0;
+
+  for (const user of allUsers) {
+    const tombstoned = await deps.hasTombstone(user.uid);
+    if (isRecipientEligible(user, adminUidSet, tombstoned)) {
+      eligibleUsers.push(user);
+    } else {
+      excludedUserCount += 1;
+    }
+  }
+
+  for (const occasion of confirmed) {
+    const stats: OccasionDeliveryStats = {
+      notificationId: occasion.notificationId,
+      occasionId: occasion.id,
+      date: occasion.date,
+      eligibleUserCount: eligibleUsers.length,
+      excludedUserCount,
+      uniqueTokenCount: 0,
+      duplicateTokenCount: 0,
+      sentCount: 0,
+      invalidTokenCount: 0,
+      transientFailureCount: 0,
+      ambiguousCount: 0,
+      skippedAlreadyClaimed: false,
+    };
+
+    if (!dryRun) {
+      const claimed = await deps.claimDeliveryLedger(occasion, nowIso);
+      if (!claimed) {
+        stats.skippedAlreadyClaimed = true;
+        result.deliveries.push(stats);
+        continue;
+      }
+
+      if (eligibleUsers.length > 0) {
+        await deps.saveNotificationRecord(occasion, eligibleUsers, nowIso);
+      }
+    }
+
+    // Deduplicate identical FCM tokens while delivering to multiple devices of the same user
+    const seenTokens = new Set<string>();
+    const targetTokens: UserFcmToken[] = [];
+
+    for (const user of eligibleUsers) {
+      const userTokens = await deps.listUserFcmTokens(user.uid);
+      for (const t of userTokens) {
+        const clean = t.token.trim();
+        if (!clean) continue;
+        if (seenTokens.has(clean)) {
+          stats.duplicateTokenCount += 1;
+          continue;
+        }
+        seenTokens.add(clean);
+        targetTokens.push({ ...t, token: clean });
+      }
+    }
+    stats.uniqueTokenCount = targetTokens.length;
+
+    if (!dryRun) {
+      for (const target of targetTokens) {
+        let outcome = await deps.sendFcm({
+          token: target.token,
+          title: occasion.title,
+          body: occasion.message,
+          notificationId: occasion.notificationId,
+          occasionId: occasion.id,
+          appVersionCode: target.appVersionCode,
+        });
+
+        // Retry ONLY confirmed transient failures — NEVER retry ambiguous outcomes
+        let attempt = 0;
+        while (outcome === 'transient' && attempt < maxTransientRetries) {
+          attempt += 1;
+          outcome = await deps.sendFcm({
+            token: target.token,
+            title: occasion.title,
+            body: occasion.message,
+            notificationId: occasion.notificationId,
+            occasionId: occasion.id,
+            appVersionCode: target.appVersionCode,
+          });
+        }
+
+        if (outcome === 'sent') stats.sentCount += 1;
+        else if (outcome === 'invalid') stats.invalidTokenCount += 1;
+        else if (outcome === 'transient') stats.transientFailureCount += 1;
+        else stats.ambiguousCount += 1;
+      }
+
+      await deps.finalizeDeliveryLedger(occasion.notificationId, stats, nowIso);
+    }
+
+    result.deliveries.push(stats);
+  }
+
+  return result;
+}

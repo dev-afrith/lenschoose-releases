@@ -1,0 +1,301 @@
+import assert from 'node:assert/strict';
+import {
+  ANNUAL_OCCASION_DATES,
+  buildOccasionNotificationId,
+  getIstDateString,
+  OCCASION_TEMPLATES,
+  resolveOccasionsForDate,
+} from './src/occasion-calendar';
+import {
+  type EligibleUserRecord,
+  type FcmDeliveryOutcome,
+  isRecipientEligible,
+  type OccasionSweepDeps,
+  runOccasionNotificationSweep,
+} from './src/occasion-scheduler';
+
+let passed = 0;
+async function check(name: string, fn: () => void | Promise<void>) {
+  await fn();
+  passed += 1;
+  console.log(`PASS [${passed}]: ${name}`);
+}
+
+function makeMockDeps(overrides?: Partial<OccasionSweepDeps>) {
+  const claimed = new Set<string>();
+  const notifications = new Map<string, { title: string; message: string; recipientUids: string[] }>();
+  const sentTokens: { token: string; title: string; body: string; notificationId: string }[] = [];
+  let reads = 0;
+
+  const defaultUsers: EligibleUserRecord[] = [
+    { uid: 'admin_1', displayName: 'Primary Admin', email: 'a@clinic.com', isAdmin: true, approvalStatus: 'approved' },
+    { uid: 'staff_ok', displayName: 'Approved Staff', email: 's@clinic.com', isAdmin: false, approvalStatus: 'approved' },
+    { uid: 'staff_legacy', displayName: 'Legacy Staff', email: 'l@clinic.com', isAdmin: false }, // no approvalStatus -> approved
+    { uid: 'staff_pending', displayName: 'Pending', email: 'p@clinic.com', isAdmin: false, approvalStatus: 'pending' },
+    { uid: 'staff_rejected', displayName: 'Rejected', email: 'r@clinic.com', isAdmin: false, approvalStatus: 'rejected' },
+    { uid: 'staff_revoked', displayName: 'Revoked', email: 'v@clinic.com', isAdmin: false, approvalStatus: 'revoked' },
+    { uid: 'staff_disabled', displayName: 'Disabled', email: 'd@clinic.com', isAdmin: false, approvalStatus: 'approved', disabled: true },
+    { uid: 'staff_deleted', displayName: 'Deleted', email: 'x@clinic.com', isAdmin: false, approvalStatus: 'approved', deleted: true },
+    { uid: 'staff_tomb', displayName: 'Tombstoned', email: 't@clinic.com', isAdmin: false, approvalStatus: 'approved' },
+  ];
+
+  const deps: OccasionSweepDeps = {
+    listAdminUids: async () => {
+      reads += 1;
+      return ['admin_1'];
+    },
+    listUsers: async () => {
+      reads += 1;
+      return defaultUsers;
+    },
+    hasTombstone: async (uid) => {
+      reads += 1;
+      return uid === 'staff_tomb';
+    },
+    listUserFcmTokens: async (uid) => {
+      reads += 1;
+      if (uid === 'admin_1') {
+        return [
+          { tokenId: 't1', token: 'tok_admin_phone', appVersionCode: 13 },
+          { tokenId: 't2', token: 'tok_admin_tablet', appVersionCode: 13 },
+        ];
+      }
+      if (uid === 'staff_ok') {
+        return [
+          { tokenId: 't3', token: 'tok_staff_1', appVersionCode: 13 },
+          { tokenId: 't4', token: 'tok_admin_phone', appVersionCode: 13 }, // duplicate token across users
+        ];
+      }
+      if (uid === 'staff_legacy') {
+        return [{ tokenId: 't5', token: 'tok_legacy_1', appVersionCode: 11 }];
+      }
+      return [];
+    },
+    claimDeliveryLedger: async (occasion) => {
+      if (claimed.has(occasion.notificationId)) return false;
+      claimed.add(occasion.notificationId);
+      return true;
+    },
+    saveNotificationRecord: async (occasion, recipients) => {
+      notifications.set(occasion.notificationId, {
+        title: occasion.title,
+        message: occasion.message,
+        recipientUids: recipients.map((r) => r.uid),
+      });
+    },
+    finalizeDeliveryLedger: async () => {},
+    sendFcm: async ({ token, title, body, notificationId }) => {
+      sentTokens.push({ token, title, body, notificationId });
+      return 'sent';
+    },
+    ...overrides,
+  };
+
+  return {
+    deps,
+    claimed,
+    notifications,
+    sentTokens,
+    getReads: () => reads,
+  };
+}
+
+async function run() {
+  await check('All 18 mandatory bilingual occasions exist with English & Tamil Unicode', () => {
+    assert.equal(OCCASION_TEMPLATES.length, 18);
+    const ids = new Set(OCCASION_TEMPLATES.map((t) => t.id));
+    assert.equal(ids.size, 18);
+    for (const t of OCCASION_TEMPLATES) {
+      assert.ok(t.title.includes('|'), `Title must be bilingual: ${t.id}`);
+      assert.ok(/[\u0B80-\u0BFF]/.test(t.title), `Title must contain Tamil Unicode: ${t.id}`);
+      assert.ok(/[\u0B80-\u0BFF]/.test(t.message), `Message must contain Tamil Unicode: ${t.id}`);
+      assert.ok(t.title.length <= 120, `FCM title length limit: ${t.id}`);
+      assert.ok(t.message.length <= 1000, `FCM body length limit: ${t.id}`);
+    }
+    const goodFriday = OCCASION_TEMPLATES.find((t) => t.id === 'good_friday')!;
+    const muharram = OCCASION_TEMPLATES.find((t) => t.id === 'muharram')!;
+    assert.equal(goodFriday.tone, 'solemn');
+    assert.equal(muharram.tone, 'solemn');
+    assert.ok(!/happy|celebrat/i.test(goodFriday.title + goodFriday.message));
+    assert.ok(!/happy|celebrat/i.test(muharram.title + muharram.message));
+  });
+
+  await check('IST timezone conversion (02:30 UTC == 08:00 AM IST & midnight boundary)', () => {
+    // 2027-01-01T02:30:00Z -> 2027-01-01 08:00 IST
+    assert.equal(getIstDateString(Date.parse('2027-01-01T02:30:00Z')), '2027-01-01');
+    // 2026-12-31T18:30:00Z -> 2027-01-01 00:00 IST
+    assert.equal(getIstDateString(Date.parse('2026-12-31T18:30:00Z')), '2027-01-01');
+    // 2026-12-31T18:29:59Z -> 2026-12-31 23:59:59 IST
+    assert.equal(getIstDateString(Date.parse('2026-12-31T18:29:59Z')), '2026-12-31');
+  });
+
+  await check('Fixed-date and verified 2027 changing-date calendar resolve accurately', () => {
+    assert.equal(resolveOccasionsForDate('2027-01-01').confirmed[0].id, 'new_year');
+    assert.equal(resolveOccasionsForDate('2027-01-15').confirmed[0].id, 'pongal');
+    assert.equal(resolveOccasionsForDate('2027-01-26').confirmed[0].id, 'republic_day');
+    assert.equal(resolveOccasionsForDate('2027-03-08').confirmed[0].id, 'womens_day');
+    assert.equal(resolveOccasionsForDate('2027-03-26').confirmed[0].id, 'good_friday');
+    assert.equal(resolveOccasionsForDate('2027-04-14').confirmed[0].id, 'tamil_new_year');
+    assert.equal(resolveOccasionsForDate('2027-05-01').confirmed[0].id, 'may_day');
+    assert.equal(resolveOccasionsForDate('2027-08-15').confirmed[0].id, 'independence_day');
+    assert.equal(resolveOccasionsForDate('2027-09-04').confirmed[0].id, 'vinayagar_chaturthi');
+    assert.equal(resolveOccasionsForDate('2027-09-12').confirmed[0].id, 'onam');
+    assert.equal(resolveOccasionsForDate('2027-10-02').confirmed[0].id, 'gandhi_jayanti');
+    assert.equal(resolveOccasionsForDate('2027-10-08').confirmed[0].id, 'ayudha_pooja');
+    assert.equal(resolveOccasionsForDate('2027-10-28').confirmed[0].id, 'diwali');
+    assert.equal(resolveOccasionsForDate('2027-12-25').confirmed[0].id, 'christmas');
+  });
+
+  await check('Provisional moon-sighting dates are safely skipped and never sent', async () => {
+    for (const d of ['2027-03-10', '2027-05-17', '2027-06-16']) {
+      const m = makeMockDeps();
+      const res = await runOccasionNotificationSweep({
+        scheduledTimeMs: Date.parse(`${d}T02:30:00Z`),
+        deps: m.deps,
+      });
+      assert.equal(res.matchedConfirmed.length, 0);
+      assert.equal(res.skippedProvisional.length, 1);
+      assert.equal(m.getReads(), 0);
+      assert.equal(m.sentTokens.length, 0);
+    }
+  });
+
+  await check('Normal day exits immediately with ZERO Firestore reads and ZERO FCM calls', async () => {
+    const m = makeMockDeps();
+    const res = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-02-10T02:30:00Z'),
+      deps: m.deps,
+    });
+    assert.equal(res.matchedConfirmed.length, 0);
+    assert.equal(res.skippedProvisional.length, 0);
+    assert.equal(m.getReads(), 0);
+    assert.equal(m.sentTokens.length, 0);
+  });
+
+  await check('Multiple occasions on same day send separate notifications without collision', async () => {
+    const m = makeMockDeps();
+    const customAnnual = {
+      ...ANNUAL_OCCASION_DATES,
+      2027: [
+        {
+          occasionId: 'milad_un_nabi',
+          date: '2027-08-15',
+          confirmationStatus: 'confirmed' as const,
+          source: 'Confirmed test moon-sighting',
+        },
+      ],
+    };
+    const res = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-08-15T02:30:00Z'),
+      deps: m.deps,
+      annualMap: customAnnual,
+    });
+    assert.deepEqual(res.matchedConfirmed.sort(), [
+      'occasion_independence_day_2027-08-15',
+      'occasion_milad_un_nabi_2027-08-15',
+    ]);
+    assert.equal(m.notifications.size, 2);
+    assert.equal(m.sentTokens.length, 8); // 4 unique tokens x 2 separate occasions
+  });
+
+  await check('Eligibility includes admin/approved/legacy and excludes pending/rejected/revoked/disabled/deleted/tombstoned', async () => {
+    const m = makeMockDeps();
+    const res = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'),
+      deps: m.deps,
+    });
+    const d = res.deliveries[0];
+    assert.equal(d.eligibleUserCount, 3);
+    assert.equal(d.excludedUserCount, 6);
+    assert.deepEqual(
+      m.notifications.get('occasion_new_year_2027-01-01')?.recipientUids.sort(),
+      ['admin_1', 'staff_legacy', 'staff_ok'],
+    );
+    assert.equal(isRecipientEligible({ uid: 'u1', displayName: 'U', email: 'e', isAdmin: false, approvalStatus: 'approved' }, new Set(), false), true);
+    assert.equal(isRecipientEligible({ uid: 'u2', displayName: 'U', email: 'e', isAdmin: false, approvalStatus: 'revoked' }, new Set(), false), false);
+  });
+
+  await check('Duplicate FCM tokens deduplicated while multi-device per user receives greeting', async () => {
+    const m = makeMockDeps();
+    const res = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'),
+      deps: m.deps,
+    });
+    const d = res.deliveries[0];
+    assert.equal(d.uniqueTokenCount, 4); // tok_admin_phone, tok_admin_tablet, tok_staff_1, tok_legacy_1
+    assert.equal(d.duplicateTokenCount, 1);
+    assert.equal(d.sentCount, 4);
+  });
+
+  await check('Duplicate & concurrent cron executions are blocked by atomic claim ledger', async () => {
+    const m = makeMockDeps();
+    const [r1, r2] = await Promise.all([
+      runOccasionNotificationSweep({ scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'), deps: m.deps }),
+      runOccasionNotificationSweep({ scheduledTimeMs: Date.parse('2027-01-01T02:30:05Z'), deps: m.deps }),
+    ]);
+    const claimedRuns = [r1, r2].filter((r) => !r.deliveries[0].skippedAlreadyClaimed);
+    const skippedRuns = [r1, r2].filter((r) => r.deliveries[0].skippedAlreadyClaimed);
+    assert.equal(claimedRuns.length, 1);
+    assert.equal(skippedRuns.length, 1);
+    assert.equal(m.sentTokens.length, 4);
+  });
+
+  await check('Transient FCM retried once; invalid & ambiguous NOT blindly resent', async () => {
+    const attempts = new Map<string, number>();
+    const m = makeMockDeps({
+      sendFcm: async ({ token }) => {
+        const c = (attempts.get(token) ?? 0) + 1;
+        attempts.set(token, c);
+        if (token === 'tok_admin_phone') return c === 1 ? 'transient' : 'sent';
+        if (token === 'tok_admin_tablet') return 'invalid';
+        if (token === 'tok_staff_1') return 'ambiguous';
+        return 'sent';
+      },
+    });
+    const res = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'),
+      deps: m.deps,
+      maxTransientRetries: 1,
+    });
+    const d = res.deliveries[0];
+    assert.equal(attempts.get('tok_admin_phone'), 2);
+    assert.equal(attempts.get('tok_admin_tablet'), 1);
+    assert.equal(attempts.get('tok_staff_1'), 1); // ambiguous NOT retried
+    assert.equal(d.sentCount, 2);
+    assert.equal(d.invalidTokenCount, 1);
+    assert.equal(d.ambiguousCount, 1);
+  });
+
+  await check('Year transition & leap year never reuse previous year changing dates', () => {
+    assert.equal(resolveOccasionsForDate('2028-02-29').confirmed.length, 0);
+    // 2027 Pongal (Jan 15) must NOT trigger in 2028 without 2028 calendar entry
+    assert.equal(resolveOccasionsForDate('2028-01-15').confirmed.length, 0);
+    // Fixed New Year still resolves in 2028
+    assert.equal(
+      resolveOccasionsForDate('2028-01-01').confirmed[0].notificationId,
+      buildOccasionNotificationId('new_year', '2028-01-01'),
+    );
+  });
+
+  await check('Dry-run previews recipients without claiming ledger, writing docs, or sending FCM', async () => {
+    const m = makeMockDeps();
+    const res = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'),
+      deps: m.deps,
+      dryRun: true,
+    });
+    assert.equal(res.dryRun, true);
+    assert.equal(res.deliveries[0].eligibleUserCount, 3);
+    assert.equal(res.deliveries[0].uniqueTokenCount, 4);
+    assert.equal(m.claimed.size, 0);
+    assert.equal(m.notifications.size, 0);
+    assert.equal(m.sentTokens.length, 0);
+  });
+
+  console.log(`\nALL ${passed} OCCASION NOTIFICATION TEST SUITES PASSED.`);
+}
+
+run().catch((err) => {
+  console.error('TEST FAILED:', err);
+  process.exit(1);
+});
