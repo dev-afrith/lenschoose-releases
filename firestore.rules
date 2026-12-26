@@ -222,7 +222,10 @@ service cloud.firestore {
         && data.storagePath is string
         && data.storagePath.size() >= 1
         && data.storagePath.size() <= 500
-        && data.storagePath.matches('^brand-media/[a-zA-Z0-9_\\-]+/(images|videos)/[a-zA-Z0-9_\\-]+\\.(webp|jpg|png|mp4)$')
+        && (
+          (data.type == 'image' && data.storagePath.matches('^brand-media/' + data.brandId + '/images/[a-zA-Z0-9_\\-]+\\.(webp|jpg|png)$'))
+          || (data.type == 'video' && data.storagePath.matches('^brand-media/' + data.brandId + '/videos/[a-zA-Z0-9_\\-]+\\.mp4$'))
+        )
         && (data.sortOrder is int || data.sortOrder is float) && data.sortOrder >= 0 && data.sortOrder <= 10000
         && data.isActive is bool
         && isValidId(data.createdBy)
@@ -356,7 +359,11 @@ service cloud.firestore {
           && isParentBrandActive(resource.data.brandId)
         )
       );
-      allow list: if isAdmin() || (isApprovedStaff() && resource.data.isActive == true);
+      allow list: if isAdmin() || (
+        isApprovedStaff()
+        && resource.data.isActive == true
+        && isParentBrandActive(resource.data.brandId)
+      );
 
       allow create: if isValidId(mediaId)
         && isAdmin()

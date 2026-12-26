@@ -74,6 +74,12 @@ export function PinchZoomWrapper({ children, onZoomStateChange }: PinchZoomWrapp
   }, []);
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    // Ignore gestures inside fullscreen dialogs/modals (they handle their own zoom & portals)
+    const target = e.target as HTMLElement | null;
+    if (target && target.closest('[role="dialog"], [data-no-pinch-zoom="true"]')) {
+      gestureRef.current.mode = 'none';
+      return;
+    }
     if (e.touches.length === 2) {
       const dist = getTouchDistance(e.touches[0], e.touches[1]);
       const mid = getTouchMidpoint(e.touches[0], e.touches[1]);

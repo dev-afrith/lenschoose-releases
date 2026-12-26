@@ -469,10 +469,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       ? query(collection(db, 'coatingVariations'))
       : query(collection(db, 'coatingVariations'), where('isActive', '==', true));
 
-    const brandMediaQuery = isActualAdmin
-      ? query(collection(db, 'brandMedia'))
-      : query(collection(db, 'brandMedia'), where('isActive', '==', true));
-
     let brandsLoaded = false;
     let benefitsLoaded = false;
     const persistGoodSnapshot = async (
@@ -511,6 +507,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
     };
 
+    let lastActiveBrandKey = '';
     const unsubBrands = onSnapshot(
       brandsQuery,
       (snapshot) => {
@@ -542,6 +539,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setTimeout(() => setSyncNotice(null), 3500);
         }
         setBrands(sorted);
+        if (!isActualAdmin) {
+          const nextIds = sorted.filter((b) => b.isActive).map((b) => b.id);
+          const nextKey = nextIds.join(',');
+          if (nextKey !== lastActiveBrandKey) {
+            lastActiveBrandKey = nextKey;
+            subscribeBrandMedia(nextIds);
+          }
+        }
         brandsLoaded = true;
         checkLoaded();
         if (!snapshot.metadata.fromCache && sorted.length > 0) {
@@ -718,42 +723,119 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       },
     );
 
-    const unsubBrandMedia = onSnapshot(
-      brandMediaQuery,
-      (snapshot) => {
-        const list: BrandMediaItem[] = sortBrandMedia(
-          snapshot.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              brandId: String(data.brandId ?? ''),
-              type: (data.type === 'video' ? 'video' : 'image') as BrandMediaType,
-              title: String(data.title ?? ''),
-              mimeType: String(data.mimeType ?? ''),
-              sizeBytes: Number(data.sizeBytes ?? 0),
-              width: typeof data.width === 'number' ? data.width : undefined,
-              height: typeof data.height === 'number' ? data.height : undefined,
-              durationSeconds:
-                typeof data.durationSeconds === 'number' ? data.durationSeconds : undefined,
-              storageProvider: (data.storageProvider as BrandMediaStorageProvider) || 'local-test',
-              storagePath: String(data.storagePath ?? ''),
-              downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : undefined,
-              thumbnailUrl: typeof data.thumbnailUrl === 'string' ? data.thumbnailUrl : undefined,
-              sortOrder: Number(data.sortOrder ?? 0),
-              isActive: Boolean(data.isActive),
-              createdBy: String(data.createdBy ?? ''),
-              createdAt: data.createdAt,
-              updatedAt: data.updatedAt,
-            };
-          }),
+    let unsubBrandMedia: () => void = () => {};
+    let currentMediaUnsubList: (() => void)[] = [];
+    const clearMediaSubs = () => {
+      for (const fn of currentMediaUnsubList) fn();
+      currentMediaUnsubList = [];
+    };
+
+    const subscribeBrandMedia = (activeBrandIds: string[]) => {
+      clearMediaSubs();
+      if (isActualAdmin) {
+        const q = query(collection(db, 'brandMedia'));
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            setBrandMedia(
+              sortBrandMedia(
+                snapshot.docs.map((d) => {
+                  const data = d.data();
+                  return {
+                    id: d.id,
+                    brandId: String(data.brandId ?? ''),
+                    type: (data.type === 'video' ? 'video' : 'image') as BrandMediaType,
+                    title: String(data.title ?? ''),
+                    mimeType: String(data.mimeType ?? ''),
+                    sizeBytes: Number(data.sizeBytes ?? 0),
+                    width: typeof data.width === 'number' ? data.width : undefined,
+                    height: typeof data.height === 'number' ? data.height : undefined,
+                    durationSeconds:
+                      typeof data.durationSeconds === 'number' ? data.durationSeconds : undefined,
+                    storageProvider: (data.storageProvider as BrandMediaStorageProvider) || 'local-test',
+                    storagePath: String(data.storagePath ?? ''),
+                    downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : undefined,
+                    thumbnailUrl: typeof data.thumbnailUrl === 'string' ? data.thumbnailUrl : undefined,
+                    sortOrder: Number(data.sortOrder ?? 0),
+                    isActive: Boolean(data.isActive),
+                    createdBy: String(data.createdBy ?? ''),
+                    createdAt: data.createdAt,
+                    updatedAt: data.updatedAt,
+                  };
+                }),
+              ),
+            );
+          },
+          () => setBrandMedia([]),
         );
-        setBrandMedia(list);
-      },
-      () => {
-        // Isolate media listener errors (e.g. rules not yet deployed) from core app/calculator
+        currentMediaUnsubList.push(unsub);
+        return;
+      }
+
+      if (activeBrandIds.length === 0) {
         setBrandMedia([]);
-      },
-    );
+        return;
+      }
+
+      // Brand-scoped listeners (max 30 IDs per Firestore 'in' filter) so server-side
+      // `allow list` parent-brand check never triggers permission-denied for staff.
+      const chunkMap = new Map<number, BrandMediaItem[]>();
+      const emitMerged = () => {
+        const merged: BrandMediaItem[] = [];
+        for (const items of chunkMap.values()) merged.push(...items);
+        setBrandMedia(sortBrandMedia(merged));
+      };
+      for (let i = 0; i < activeBrandIds.length; i += 30) {
+        const chunkIdx = i / 30;
+        const chunk = activeBrandIds.slice(i, i + 30);
+        const q = query(
+          collection(db, 'brandMedia'),
+          where('brandId', 'in', chunk),
+          where('isActive', '==', true),
+        );
+        const unsub = onSnapshot(
+          q,
+          (snapshot) => {
+            chunkMap.set(
+              chunkIdx,
+              snapshot.docs.map((d) => {
+                const data = d.data();
+                return {
+                  id: d.id,
+                  brandId: String(data.brandId ?? ''),
+                  type: (data.type === 'video' ? 'video' : 'image') as BrandMediaType,
+                  title: String(data.title ?? ''),
+                  mimeType: String(data.mimeType ?? ''),
+                  sizeBytes: Number(data.sizeBytes ?? 0),
+                  width: typeof data.width === 'number' ? data.width : undefined,
+                  height: typeof data.height === 'number' ? data.height : undefined,
+                  durationSeconds:
+                    typeof data.durationSeconds === 'number' ? data.durationSeconds : undefined,
+                  storageProvider: (data.storageProvider as BrandMediaStorageProvider) || 'local-test',
+                  storagePath: String(data.storagePath ?? ''),
+                  downloadUrl: typeof data.downloadUrl === 'string' ? data.downloadUrl : undefined,
+                  thumbnailUrl: typeof data.thumbnailUrl === 'string' ? data.thumbnailUrl : undefined,
+                  sortOrder: Number(data.sortOrder ?? 0),
+                  isActive: Boolean(data.isActive),
+                  createdBy: String(data.createdBy ?? ''),
+                  createdAt: data.createdAt,
+                  updatedAt: data.updatedAt,
+                };
+              }),
+            );
+            emitMerged();
+          },
+          () => {
+            chunkMap.delete(chunkIdx);
+            emitMerged();
+          },
+        );
+        currentMediaUnsubList.push(unsub);
+      }
+    };
+
+    subscribeBrandMedia(brandsRef.current.filter((b) => b.isActive).map((b) => b.id));
+    unsubBrandMedia = clearMediaSubs;
 
     return () => {
       unsubBrands();

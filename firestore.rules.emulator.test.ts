@@ -997,9 +997,19 @@ async function run() {
       }).firestore();
       const unauthDb = testEnv.unauthenticatedContext().firestore();
 
-      // Approved staff can read active media on active parent brand & list active media
+      // Approved staff can read active media on active parent brand & run brand-scoped active list query
       await assertSucceeds(getDoc(doc(approvedStaffDb, 'brandMedia', 'media_img_1')));
       await assertSucceeds(
+        getDocs(
+          query(
+            collection(approvedStaffDb, 'brandMedia'),
+            where('brandId', '==', 'brand_active'),
+            where('isActive', '==', true),
+          ),
+        ),
+      );
+      // Un-scoped list query (without brandId constraint) is denied server-side
+      await assertFails(
         getDocs(query(collection(approvedStaffDb, 'brandMedia'), where('isActive', '==', true))),
       );
 
@@ -1204,14 +1214,70 @@ async function run() {
 
       // Admin CAN read media on inactive parent brand
       await assertSucceeds(getDoc(doc(bootAdminDb, 'brandMedia', 'media_on_inactive_brand')));
-      // Approved staff CANNOT read media on inactive parent brand
+      // Approved staff CANNOT read media on inactive parent brand (get OR list)
       await assertFails(getDoc(doc(approvedStaffDb, 'brandMedia', 'media_on_inactive_brand')));
+      await assertFails(
+        getDocs(query(collection(approvedStaffDb, 'brandMedia'), where('isActive', '==', true))),
+      );
+      // Brand-scoped query for active brand SUCCEEDS for approved staff
+      await assertSucceeds(
+        getDocs(
+          query(
+            collection(approvedStaffDb, 'brandMedia'),
+            where('brandId', '==', 'brand_active'),
+            where('isActive', '==', true),
+          ),
+        ),
+      );
 
       // Clean up
       await assertSucceeds(deleteDoc(doc(bootAdminDb, 'brandMedia', 'media_on_inactive_brand')));
     });
 
-    assert.equal(passed, 25);
+    await check('brandMedia: storagePath must match exact brandId and media type', async () => {
+      const bootAdminDb = testEnv.authenticatedContext('boot_admin_1', {
+        email: BOOTSTRAP_EMAIL,
+        email_verified: true,
+      }).firestore();
+
+      // Cross-brand storagePath rejected
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_cross_brand'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Cross Brand Spoof',
+          mimeType: 'image/webp',
+          sizeBytes: 1024,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_inactive/images/spoof.webp',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Cross-type storagePath rejected
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_cross_type'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Cross Type Spoof',
+          mimeType: 'image/webp',
+          sizeBytes: 1024,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_active/videos/spoof.mp4',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+    });
+
+    assert.equal(passed, 26);
     console.log(`\nALL ${passed} SECURITY RULE TEST SUITES PASSED.`);
   } finally {
     await testEnv.cleanup();

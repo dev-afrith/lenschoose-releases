@@ -1,5 +1,6 @@
 import { RotateCcw, X, ZoomIn, ZoomOut } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 
 interface FullscreenImageViewerProps {
   title: string;
@@ -44,11 +45,26 @@ export function FullscreenImageViewer({
     };
   }, [onClose]);
 
+  const clampOffset = (x: number, y: number, targetScale: number) => {
+    if (!Number.isFinite(targetScale) || targetScale <= 1.01) {
+      return { x: 0, y: 0 };
+    }
+    const maxX = Math.max(0, ((window.innerWidth || 360) * (targetScale - 1)) / 2);
+    const maxY = Math.max(0, ((window.innerHeight || 640) * (targetScale - 1)) / 2);
+    return {
+      x: Number.isFinite(x) ? Math.max(-maxX, Math.min(maxX, x)) : 0,
+      y: Number.isFinite(y) ? Math.max(-maxY, Math.min(maxY, y)) : 0,
+    };
+  };
+
   const applyScale = (next: number) => {
+    if (!Number.isFinite(next)) return;
     const clamped = Math.max(MIN_IMG_ZOOM, Math.min(MAX_IMG_ZOOM, Number(next.toFixed(2))));
     setScale(clamped);
     if (clamped <= 1) {
       setOffset({ x: 0, y: 0 });
+    } else {
+      setOffset((prev) => clampOffset(prev.x, prev.y, clamped));
     }
   };
 
@@ -58,15 +74,19 @@ export function FullscreenImageViewer({
   };
 
   const getTouchDistance = (touches: React.TouchList) => {
+    if (touches.length < 2) return 0;
     const dx = touches[0].clientX - touches[1].clientX;
     const dy = touches[0].clientY - touches[1].clientY;
-    return Math.hypot(dx, dy);
+    const dist = Math.hypot(dx, dy);
+    return Number.isFinite(dist) ? dist : 0;
   };
 
   const handleTouchStart = (e: React.TouchEvent) => {
+    e.stopPropagation();
     if (e.touches.length === 2) {
-      pinchStartDistRef.current = getTouchDistance(e.touches);
-      pinchStartScaleRef.current = scale;
+      const dist = getTouchDistance(e.touches);
+      pinchStartDistRef.current = dist >= 1 ? dist : null;
+      pinchStartScaleRef.current = Number.isFinite(scale) ? scale : 1;
       dragStartRef.current = null;
     } else if (e.touches.length === 1) {
       const now = Date.now();
@@ -94,26 +114,44 @@ export function FullscreenImageViewer({
   };
 
   const handleTouchMove = (e: React.TouchEvent) => {
-    if (e.touches.length === 2 && pinchStartDistRef.current) {
+    e.stopPropagation();
+    if (e.touches.length === 2 && pinchStartDistRef.current && pinchStartDistRef.current >= 1) {
       e.preventDefault();
       const dist = getTouchDistance(e.touches);
-      const next = pinchStartScaleRef.current * (dist / pinchStartDistRef.current);
-      applyScale(next);
+      if (dist >= 1) {
+        const next = pinchStartScaleRef.current * (dist / pinchStartDistRef.current);
+        applyScale(next);
+      }
     } else if (e.touches.length === 1 && dragStartRef.current && scale > 1) {
       e.preventDefault();
       const dx = e.touches[0].clientX - dragStartRef.current.x;
       const dy = e.touches[0].clientY - dragStartRef.current.y;
-      setOffset({ x: dragStartRef.current.ox + dx, y: dragStartRef.current.oy + dy });
+      setOffset(clampOffset(dragStartRef.current.ox + dx, dragStartRef.current.oy + dy, scale));
     }
   };
 
   const handleTouchEnd = (e: React.TouchEvent) => {
+    e.stopPropagation();
     if (e.touches.length < 2) {
       pinchStartDistRef.current = null;
     }
     if (e.touches.length === 0) {
       dragStartRef.current = null;
+    } else if (e.touches.length === 1 && scale > 1) {
+      // Smooth pinch-to-pan transition when lifting one finger
+      dragStartRef.current = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY,
+        ox: offset.x,
+        oy: offset.y,
+      };
     }
+  };
+
+  const handleTouchCancel = (e: React.TouchEvent) => {
+    e.stopPropagation();
+    pinchStartDistRef.current = null;
+    dragStartRef.current = null;
   };
 
   const handleMouseDown = (e: React.MouseEvent) => {
@@ -132,13 +170,19 @@ export function FullscreenImageViewer({
     dragStartRef.current = null;
   };
 
-  return (
+  const viewerContent = (
     <div
-      className="fixed inset-0 z-50 bg-black/95 flex flex-col justify-between p-3 sm:p-6 select-none"
+      data-no-pinch-zoom="true"
+      data-no-tab-swipe="true"
+      className="fixed inset-0 z-50 bg-black/95 flex flex-col justify-between p-3 sm:p-6 select-none touch-none"
       role="dialog"
       aria-modal="true"
       aria-label={title}
       onClick={onClose}
+      onTouchStart={(e) => e.stopPropagation()}
+      onTouchMove={(e) => e.stopPropagation()}
+      onTouchEnd={(e) => e.stopPropagation()}
+      onTouchCancel={(e) => e.stopPropagation()}
     >
       {/* Top Bar: Zoom Controls + Close */}
       <div
@@ -196,6 +240,7 @@ export function FullscreenImageViewer({
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
+        onTouchCancel={handleTouchCancel}
         onMouseDown={handleMouseDown}
         onMouseMove={handleMouseMove}
         onMouseUp={handleMouseUp}
@@ -209,6 +254,8 @@ export function FullscreenImageViewer({
           draggable={false}
           style={{
             transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+            transformOrigin: 'center center',
+            willChange: 'transform',
             transition: dragStartRef.current || pinchStartDistRef.current ? 'none' : 'transform 160ms ease-out',
           }}
           className={`max-w-full max-h-full object-contain rounded-lg ${
@@ -224,4 +271,6 @@ export function FullscreenImageViewer({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(viewerContent, document.body) : viewerContent;
 }
