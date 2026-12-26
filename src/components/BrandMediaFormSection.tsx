@@ -117,12 +117,22 @@ export function BrandMediaFormSection({
         errors.push(check.error);
         continue;
       }
+      // Materialize file bytes immediately so Android content:// picker permissions
+      // cannot expire between file selection and clicking Save.
+      let materializedFile: File = file;
+      try {
+        const bytes = await file.arrayBuffer();
+        materializedFile = new File([bytes], file.name, { type: check.verifiedMime });
+      } catch {
+        errors.push(`Unable to read "${file.name}" from device storage. Please pick the file again.`);
+        continue;
+      }
       const tempId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-      const previewUrl = URL.createObjectURL(file);
+      const previewUrl = URL.createObjectURL(materializedFile);
       validAdditions.push({
         tempId,
         type,
-        file,
+        file: materializedFile,
         verifiedMime: check.verifiedMime,
         title: deriveMediaTitleFromFilename(
           file.name,

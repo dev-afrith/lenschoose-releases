@@ -269,27 +269,42 @@ export async function probeVideoPlayability(file: Blob): Promise<{
 
 /**
  * Optimizes an image to WebP (with JPEG fallback) while keeping small text &
- * technical optical diagrams sharp. Never overcompresses images.
+ * technical optical diagrams sharp. Uses createImageBitmap -> FileReader data URL
+ * fallback for reliable decoding on Android Capacitor WebView, and safely falls
+ * back to uploading the original magic-byte-verified image if canvas decoding fails.
  */
-export async function optimizeBrandImageFile(file: File): Promise<{
+export async function optimizeBrandImageFile(
+  file: File,
+  verifiedMime?: string,
+): Promise<{
   blob: Blob;
   mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
   width: number;
   height: number;
 }> {
-  const objectUrl = URL.createObjectURL(file);
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error('Failed to decode image.'));
-      el.src = objectUrl;
-    });
+  const safeFallbackMime = (
+    verifiedMime === 'image/webp' ||
+    verifiedMime === 'image/png' ||
+    verifiedMime === 'image/jpeg'
+      ? verifiedMime
+      : file.type === 'image/webp' || file.type === 'image/png'
+        ? file.type
+        : 'image/jpeg'
+  ) as 'image/webp' | 'image/jpeg' | 'image/png';
 
+  const drawFromSource = async (
+    source: CanvasImageSource,
+    srcWidth: number,
+    srcHeight: number,
+  ): Promise<{
+    blob: Blob;
+    mimeType: 'image/webp' | 'image/jpeg' | 'image/png';
+    width: number;
+    height: number;
+  }> => {
     const maxEdge = 1600;
-    let width = img.naturalWidth || img.width;
-    let height = img.naturalHeight || img.height;
-
+    let width = Math.max(1, srcWidth);
+    let height = Math.max(1, srcHeight);
     if (width > maxEdge || height > maxEdge) {
       const ratio = Math.min(maxEdge / width, maxEdge / height);
       width = Math.max(1, Math.round(width * ratio));
@@ -301,30 +316,22 @@ export async function optimizeBrandImageFile(file: File): Promise<{
     canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      return {
-        blob: file,
-        mimeType: (file.type as 'image/webp' | 'image/jpeg' | 'image/png') || 'image/jpeg',
-        width,
-        height,
-      };
+      return { blob: file, mimeType: safeFallbackMime, width, height };
     }
-
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(img, 0, 0, width, height);
+    ctx.drawImage(source, 0, 0, width, height);
 
     const webpBlob = await new Promise<Blob | null>((resolve) =>
       canvas.toBlob((b) => resolve(b), 'image/webp', 0.88),
     );
     if (webpBlob && webpBlob.type === 'image/webp' && webpBlob.size > 0) {
-      // If original is already smaller WebP/PNG with sharp text, keep original
-      if ((file.type === 'image/webp' || file.type === 'image/png') && file.size <= webpBlob.size && width === img.naturalWidth) {
-        return {
-          blob: file,
-          mimeType: file.type as 'image/webp' | 'image/png',
-          width,
-          height,
-        };
+      if (
+        (safeFallbackMime === 'image/webp' || safeFallbackMime === 'image/png') &&
+        file.size <= webpBlob.size &&
+        width === srcWidth
+      ) {
+        return { blob: file, mimeType: safeFallbackMime, width, height };
       }
       return { blob: webpBlob, mimeType: 'image/webp', width, height };
     }
@@ -335,15 +342,41 @@ export async function optimizeBrandImageFile(file: File): Promise<{
     if (jpegBlob && jpegBlob.size > 0) {
       return { blob: jpegBlob, mimeType: 'image/jpeg', width, height };
     }
+    return { blob: file, mimeType: safeFallbackMime, width, height };
+  };
 
-    return {
-      blob: file,
-      mimeType: (file.type as 'image/webp' | 'image/jpeg' | 'image/png') || 'image/jpeg',
-      width,
-      height,
-    };
-  } finally {
-    URL.revokeObjectURL(objectUrl);
+  // Strategy 1: createImageBitmap (best compatibility with Android WebView & large files)
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bitmap = await createImageBitmap(file);
+      try {
+        return await drawFromSource(bitmap, bitmap.width, bitmap.height);
+      } finally {
+        bitmap.close();
+      }
+    } catch {
+      // Fall through to FileReader data URL strategy
+    }
+  }
+
+  // Strategy 2: FileReader data URL (avoids Android WebView blob: URI decode quirks)
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('FileReader failed'));
+      reader.readAsDataURL(file);
+    });
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Image element decode failed'));
+      el.src = dataUrl;
+    });
+    return await drawFromSource(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+  } catch {
+    // Strategy 3: Safe fallback — upload original magic-byte-verified image without failing
+    return { blob: file, mimeType: safeFallbackMime, width: 0, height: 0 };
   }
 }
 
@@ -494,11 +527,11 @@ export async function uploadBrandMediaBlob(params: {
   let durationSeconds: number | undefined;
 
   if (type === 'image') {
-    const optimized = await optimizeBrandImageFile(file);
+    const optimized = await optimizeBrandImageFile(file, verifiedMime);
     uploadBlob = optimized.blob;
     finalMime = optimized.mimeType;
-    width = optimized.width;
-    height = optimized.height;
+    width = optimized.width > 0 ? optimized.width : undefined;
+    height = optimized.height > 0 ? optimized.height : undefined;
     onProgress?.(40);
   } else {
     // Never strip audio or re-encode video in browser JS (preserves original audio track & keeps APK tiny).

@@ -26,11 +26,16 @@ export function clearB2SessionCache(): void {
   cachedSession = null;
 }
 
+function cleanSecret(value?: string): string {
+  if (!value) return '';
+  return value.trim().replace(/^["']+|["']+$/g, '').trim();
+}
+
 export async function authorizeB2(env: B2Env): Promise<B2AuthSession> {
-  const keyId = env.B2_KEY_ID?.trim();
-  const appKey = env.B2_APPLICATION_KEY?.trim();
-  const bucketId = env.B2_BUCKET_ID?.trim();
-  const bucketName = env.B2_BUCKET_NAME?.trim();
+  const keyId = cleanSecret(env.B2_KEY_ID);
+  const appKey = cleanSecret(env.B2_APPLICATION_KEY);
+  const bucketId = cleanSecret(env.B2_BUCKET_ID);
+  const bucketName = cleanSecret(env.B2_BUCKET_NAME);
 
   if (!keyId || !appKey || !bucketId || !bucketName) {
     throw new Error('Backblaze B2 secrets are not configured.');
@@ -48,6 +53,11 @@ export async function authorizeB2(env: B2Env): Promise<B2AuthSession> {
   });
 
   if (!res.ok) {
+    if (res.status === 401) {
+      throw new Error(
+        'B2 authorize failed (401): B2_KEY_ID or B2_APPLICATION_KEY was rejected by Backblaze. Re-enter both secrets without quotes or extra spaces.',
+      );
+    }
     throw new Error(`B2 authorize failed (${res.status}).`);
   }
 
