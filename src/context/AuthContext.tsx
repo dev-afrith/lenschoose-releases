@@ -1179,13 +1179,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const brandMediaByBrandId = useMemo(() => {
     const map = new Map<string, { images: BrandMediaItem[]; videos: BrandMediaItem[] }>();
+    const activeBrandIds = new Set(brands.filter((b) => b.isActive).map((b) => b.id));
     const isLocalTestHost =
       typeof window !== 'undefined' &&
       (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
     for (const item of brandMedia) {
       if (!item.brandId || !item.isActive) continue;
+      if (!isActualAdmin && !activeBrandIds.has(item.brandId)) continue;
       // Never expose device-local test references to production staff devices
-      if (item.storageProvider === 'local-test' && !isLocalTestHost) continue;
+      if (item.storageProvider !== 'backblaze-b2' && !isLocalTestHost) continue;
       let bucket = map.get(item.brandId);
       if (!bucket) {
         bucket = { images: [], videos: [] };
@@ -1195,7 +1197,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       else bucket.videos.push(item);
     }
     return map;
-  }, [brandMedia]);
+  }, [brandMedia, brands, isActualAdmin]);
 
   const value: AuthContextValue = {
     user,

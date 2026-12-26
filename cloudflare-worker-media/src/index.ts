@@ -361,6 +361,38 @@ async function verifyStreamToken(
   return diff === 0;
 }
 
+function detectSignatureMime(header: Uint8Array): string | null {
+  if (header.length < 4) return null;
+  if (header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47) {
+    return 'image/png';
+  }
+  if (header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    header.length >= 12 &&
+    header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46 &&
+    header[8] === 0x57 && header[9] === 0x45 && header[10] === 0x42 && header[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  if (
+    header.length >= 12 &&
+    header[4] === 0x66 && header[5] === 0x74 && header[6] === 0x79 && header[7] === 0x70
+  ) {
+    const brand = String.fromCharCode(header[8], header[9], header[10], header[11]);
+    if (brand === 'qt  ') return 'video/quicktime';
+    return 'video/mp4';
+  }
+  return null;
+}
+
+async function isParentBrandActive(env: Env, oauthToken: string, brandId: string): Promise<boolean> {
+  if (!brandId || !/^[a-zA-Z0-9_-]{1,128}$/.test(brandId)) return false;
+  const brandDoc = await getFirestoreDoc(env, oauthToken, `brands/${brandId}`);
+  return Boolean(brandDoc && brandDoc.fields?.isActive?.booleanValue === true);
+}
+
 function getBearerToken(request: Request): string | null {
   const header = request.headers.get('Authorization') || '';
   if (!header.startsWith('Bearer ')) return null;
@@ -447,8 +479,20 @@ export default {
           return jsonResponse({ error: 'Media is not active.' }, 403, origin);
         }
 
+        const parentBrandId = mediaDoc.fields?.brandId?.stringValue || '';
+        if (!access.isAdmin) {
+          const parentActive = await isParentBrandActive(env, oauthForStream, parentBrandId);
+          if (!parentActive) {
+            return jsonResponse({ error: 'Parent brand is inactive or deleted.' }, 403, origin);
+          }
+        }
+
         const storagePath = mediaDoc.fields?.storagePath?.stringValue || '';
-        if (!storagePath.startsWith('brand-media/') || storagePath.includes('..')) {
+        if (
+          !storagePath.startsWith('brand-media/') ||
+          storagePath.includes('..') ||
+          !/^brand-media\/[a-zA-Z0-9_-]+\/(images|videos)\/[a-zA-Z0-9_-]+\.(webp|jpg|png|mp4)$/.test(storagePath)
+        ) {
           return jsonResponse({ error: 'Invalid storagePath.' }, 400, origin);
         }
 
@@ -545,15 +589,65 @@ export default {
           return jsonResponse({ error: 'Empty request body.' }, 400, origin);
         }
 
+        // Verify actual file header signature & streamed byte count (not full-frame transcoding)
+        const reader = request.body.getReader();
+        const firstRead = await reader.read();
+        if (firstRead.done || !firstRead.value || firstRead.value.byteLength < 12) {
+          await reader.cancel().catch(() => {});
+          return jsonResponse({ error: 'File is empty or truncated.' }, 400, origin);
+        }
+        const detectedMime = detectSignatureMime(firstRead.value.slice(0, 16));
+        if (!detectedMime || detectedMime !== contentType) {
+          await reader.cancel().catch(() => {});
+          return jsonResponse(
+            {
+              error: `Uploaded file signature (${detectedMime || 'unknown'}) does not match declared Content-Type (${contentType}).`,
+            },
+            400,
+            origin,
+          );
+        }
+
+        const maxAllowed = mediaType === 'image' ? maxImage : maxVideo;
+        let receivedBytes = firstRead.value.byteLength;
+        const verifiedStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(firstRead.value);
+          },
+          async pull(controller) {
+            const { done, value } = await reader.read();
+            if (done) {
+              controller.close();
+              return;
+            }
+            receivedBytes += value.byteLength;
+            if (receivedBytes > maxAllowed) {
+              controller.error(new Error('Upload exceeded allowed byte limit.'));
+              await reader.cancel().catch(() => {});
+              return;
+            }
+            controller.enqueue(value);
+          },
+          cancel() {
+            void reader.cancel().catch(() => {});
+          },
+        });
+
         const storagePath = `brand-media/${brandId}/${mediaType}s/${mediaId}.${mimeToExt(contentType)}`;
         const session = await authorizeB2(env);
-        const uploaded = await uploadStreamToB2({
-          session,
-          storagePath,
-          contentType,
-          contentLength,
-          body: request.body,
-        });
+        let uploaded;
+        try {
+          uploaded = await uploadStreamToB2({
+            session,
+            storagePath,
+            contentType,
+            contentLength,
+            body: verifiedStream,
+          });
+        } catch (uploadErr) {
+          await deleteFileFromB2({ session, storagePath }).catch(() => {});
+          throw uploadErr;
+        }
 
         return jsonResponse(
           {
@@ -561,6 +655,7 @@ export default {
             storageProvider: 'backblaze-b2',
             storagePath: uploaded.fileName,
             sizeBytes: uploaded.contentLength,
+            receivedBytes,
           },
           201,
           origin,
@@ -589,8 +684,20 @@ export default {
           return jsonResponse({ error: 'Media is not active.' }, 403, origin);
         }
 
+        const parentBrandId = mediaDoc.fields?.brandId?.stringValue || '';
+        if (!access.isAdmin) {
+          const parentActive = await isParentBrandActive(env, oauthToken, parentBrandId);
+          if (!parentActive) {
+            return jsonResponse({ error: 'Parent brand is inactive or deleted.' }, 403, origin);
+          }
+        }
+
         const storagePath = mediaDoc.fields?.storagePath?.stringValue || '';
-        if (!storagePath.startsWith('brand-media/') || storagePath.includes('..')) {
+        if (
+          !storagePath.startsWith('brand-media/') ||
+          storagePath.includes('..') ||
+          !/^brand-media\/[a-zA-Z0-9_-]+\/(images|videos)\/[a-zA-Z0-9_-]+\.(webp|jpg|png|mp4)$/.test(storagePath)
+        ) {
           return jsonResponse({ error: 'Invalid storagePath.' }, 400, origin);
         }
 

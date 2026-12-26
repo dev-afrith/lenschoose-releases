@@ -900,13 +900,13 @@ async function run() {
       );
     });
 
-    await check('brandMedia: admin can create, update, and delete valid image/video metadata', async () => {
+    await check('brandMedia: admin can create, update, and delete valid backblaze-b2 image/video metadata', async () => {
       const bootAdminDb = testEnv.authenticatedContext('boot_admin_1', {
         email: BOOTSTRAP_EMAIL,
         email_verified: true,
       }).firestore();
 
-      // Create valid image metadata
+      // Create valid image metadata (strict backblaze-b2, no external downloadUrl bypass)
       await assertSucceeds(
         setDoc(doc(bootAdminDb, 'brandMedia', 'media_img_1'), {
           brandId: 'brand_active',
@@ -916,7 +916,7 @@ async function run() {
           sizeBytes: 245760,
           width: 1200,
           height: 800,
-          storageProvider: 'local-test',
+          storageProvider: 'backblaze-b2',
           storagePath: 'brand-media/brand_active/images/media_img_1.webp',
           sortOrder: 1,
           isActive: true,
@@ -926,7 +926,7 @@ async function run() {
         }),
       );
 
-      // Create valid video metadata
+      // Create valid MP4 video metadata
       await assertSucceeds(
         setDoc(doc(bootAdminDb, 'brandMedia', 'media_vid_1'), {
           brandId: 'brand_active',
@@ -937,9 +937,8 @@ async function run() {
           width: 1280,
           height: 720,
           durationSeconds: 32.5,
-          storageProvider: 'cloudflare-r2',
+          storageProvider: 'backblaze-b2',
           storagePath: 'brand-media/brand_active/videos/media_vid_1.mp4',
-          downloadUrl: 'https://media.lenschoose.example/brand-media/media_vid_1.mp4',
           sortOrder: 2,
           isActive: true,
           createdBy: 'boot_admin_1',
@@ -948,7 +947,7 @@ async function run() {
         }),
       );
 
-      // Update title/storagePath on same brandId succeeds
+      // Update title on same brandId succeeds
       await assertSucceeds(
         updateDoc(doc(bootAdminDb, 'brandMedia', 'media_img_1'), {
           title: 'Essilor ARC Coating v2',
@@ -964,7 +963,7 @@ async function run() {
         }),
       );
 
-      // Reject inactive media visible only to admin
+      // Inactive media visible only to admin
       await assertSucceeds(
         setDoc(doc(bootAdminDb, 'brandMedia', 'media_hidden_1'), {
           brandId: 'brand_active',
@@ -972,7 +971,7 @@ async function run() {
           title: 'Hidden Draft Image',
           mimeType: 'image/png',
           sizeBytes: 12000,
-          storageProvider: 'local-test',
+          storageProvider: 'backblaze-b2',
           storagePath: 'brand-media/brand_active/images/media_hidden_1.png',
           sortOrder: 3,
           isActive: false,
@@ -998,7 +997,7 @@ async function run() {
       }).firestore();
       const unauthDb = testEnv.unauthenticatedContext().firestore();
 
-      // Approved staff can read active media & list active media
+      // Approved staff can read active media on active parent brand & list active media
       await assertSucceeds(getDoc(doc(approvedStaffDb, 'brandMedia', 'media_img_1')));
       await assertSucceeds(
         getDocs(query(collection(approvedStaffDb, 'brandMedia'), where('isActive', '==', true))),
@@ -1013,7 +1012,7 @@ async function run() {
           title: 'Unauthorized',
           mimeType: 'image/webp',
           sizeBytes: 1000,
-          storageProvider: 'local-test',
+          storageProvider: 'backblaze-b2',
           storagePath: 'brand-media/brand_active/images/hack.webp',
           sortOrder: 1,
           isActive: true,
@@ -1036,59 +1035,115 @@ async function run() {
       await assertFails(getDoc(doc(unauthDb, 'brandMedia', 'media_img_1')));
     });
 
-    await check('brandMedia: rejects invalid MIME types, oversized payloads, non-HTTPS URLs, and cleans up', async () => {
+    await check('brandMedia: rejects non-B2 providers, non-MP4 videos, invalid paths, external URLs, oversized files', async () => {
       const bootAdminDb = testEnv.authenticatedContext('boot_admin_1', {
         email: BOOTSTRAP_EMAIL,
         email_verified: true,
       }).firestore();
 
-      // Reject executable/SVG MIME type
+      // Reject non-backblaze-b2 providers
+      for (const badProvider of ['local-test', 'external-url', 'cloudflare-r2', 'firebase-storage']) {
+        await assertFails(
+          setDoc(doc(bootAdminDb, 'brandMedia', `media_bad_${badProvider}`), {
+            brandId: 'brand_active',
+            type: 'image',
+            title: 'Bad Provider',
+            mimeType: 'image/webp',
+            sizeBytes: 500,
+            storageProvider: badProvider,
+            storagePath: 'brand-media/brand_active/images/bad.webp',
+            sortOrder: 1,
+            isActive: true,
+            createdBy: 'boot_admin_1',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+
+      // Reject non-MP4 videos
       await assertFails(
-        setDoc(doc(bootAdminDb, 'brandMedia', 'media_bad_mime'), {
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_webm_vid'), {
+          brandId: 'brand_active',
+          type: 'video',
+          title: 'WebM Rejected',
+          mimeType: 'video/webm',
+          sizeBytes: 1024,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_active/videos/bad.mp4',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Reject arbitrary downloadUrl bypass field
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_ext_bypass'), {
+          brandId: 'brand_active',
+          type: 'video',
+          title: 'Bypass',
+          mimeType: 'video/mp4',
+          sizeBytes: 1024,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_active/videos/bypass.mp4',
+          downloadUrl: 'https://evil.example/video.mp4',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Reject path traversal / unrelated prefix
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_bad_path'), {
+          brandId: 'brand_active',
+          type: 'image',
+          title: 'Traversal',
+          mimeType: 'image/webp',
+          sizeBytes: 500,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'other-bucket/brand_active/images/bad.webp',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Reject oversized video (> 50 MiB)
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_huge_vid'), {
+          brandId: 'brand_active',
+          type: 'video',
+          title: 'Too Big',
+          mimeType: 'video/mp4',
+          sizeBytes: 60 * 1024 * 1024,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_active/videos/big.mp4',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Reject SVG MIME type
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_bad_svg'), {
           brandId: 'brand_active',
           type: 'image',
           title: 'Bad SVG',
           mimeType: 'image/svg+xml',
           sizeBytes: 500,
-          storageProvider: 'local-test',
-          storagePath: 'brand-media/brand_active/images/bad.svg',
-          sortOrder: 1,
-          isActive: true,
-          createdBy: 'boot_admin_1',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-      );
-
-      // Reject oversized image (> 10 MiB)
-      await assertFails(
-        setDoc(doc(bootAdminDb, 'brandMedia', 'media_huge_img'), {
-          brandId: 'brand_active',
-          type: 'image',
-          title: 'Too Big',
-          mimeType: 'image/webp',
-          sizeBytes: 20 * 1024 * 1024,
-          storageProvider: 'local-test',
-          storagePath: 'brand-media/brand_active/images/big.webp',
-          sortOrder: 1,
-          isActive: true,
-          createdBy: 'boot_admin_1',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-      );
-
-      // Reject non-HTTPS downloadUrl
-      await assertFails(
-        setDoc(doc(bootAdminDb, 'brandMedia', 'media_http_url'), {
-          brandId: 'brand_active',
-          type: 'video',
-          title: 'Insecure Video',
-          mimeType: 'video/mp4',
-          sizeBytes: 1024,
-          storageProvider: 'external-url',
-          storagePath: 'brand-media/brand_active/videos/insecure.mp4',
-          downloadUrl: 'http://insecure.example/video.mp4',
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_active/images/bad.png',
           sortOrder: 1,
           isActive: true,
           createdBy: 'boot_admin_1',
@@ -1101,7 +1156,62 @@ async function run() {
       await assertSucceeds(deleteDoc(doc(bootAdminDb, 'brandMedia', 'media_hidden_1')));
     });
 
-    assert.equal(passed, 24);
+    await check('brandMedia: inactive or missing parent brand denies staff get while admin keeps access', async () => {
+      const bootAdminDb = testEnv.authenticatedContext('boot_admin_1', {
+        email: BOOTSTRAP_EMAIL,
+        email_verified: true,
+      }).firestore();
+      const approvedStaffDb = testEnv.authenticatedContext('approved_staff_1', {
+        email: 'approved@clinic.com',
+        email_verified: true,
+      }).firestore();
+
+      // Admin can create media under inactive brand
+      await assertSucceeds(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_on_inactive_brand'), {
+          brandId: 'brand_inactive',
+          type: 'image',
+          title: 'Inactive Brand Image',
+          mimeType: 'image/png',
+          sizeBytes: 4096,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_inactive/images/media_on_inactive_brand.png',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Cannot create media for non-existent parent brand
+      await assertFails(
+        setDoc(doc(bootAdminDb, 'brandMedia', 'media_on_missing_brand'), {
+          brandId: 'brand_does_not_exist',
+          type: 'image',
+          title: 'Orphan Image',
+          mimeType: 'image/png',
+          sizeBytes: 4096,
+          storageProvider: 'backblaze-b2',
+          storagePath: 'brand-media/brand_does_not_exist/images/orphan.png',
+          sortOrder: 1,
+          isActive: true,
+          createdBy: 'boot_admin_1',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Admin CAN read media on inactive parent brand
+      await assertSucceeds(getDoc(doc(bootAdminDb, 'brandMedia', 'media_on_inactive_brand')));
+      // Approved staff CANNOT read media on inactive parent brand
+      await assertFails(getDoc(doc(approvedStaffDb, 'brandMedia', 'media_on_inactive_brand')));
+
+      // Clean up
+      await assertSucceeds(deleteDoc(doc(bootAdminDb, 'brandMedia', 'media_on_inactive_brand')));
+    });
+
+    assert.equal(passed, 25);
     console.log(`\nALL ${passed} SECURITY RULE TEST SUITES PASSED.`);
   } finally {
     await testEnv.cleanup();
