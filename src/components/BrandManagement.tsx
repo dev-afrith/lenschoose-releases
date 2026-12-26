@@ -22,6 +22,7 @@ import { useAuth } from '../context/AuthContext';
 import { useConfirm } from '../context/ConfirmationContext';
 import {
   deleteBrandMediaBlob,
+  invalidateBrandMediaCache,
   isRemoteStorageConfigured,
   uploadBrandMediaBlob,
 } from '../lib/brandMediaStorage';
@@ -64,6 +65,16 @@ export function BrandManagement({
   );
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [uploadStatusText, setUploadStatusText] = useState<string | null>(null);
+  const [mediaSaveDialog, setMediaSaveDialog] = useState<{
+    open: boolean;
+    brandName: string;
+    total: number;
+    completed: number;
+    currentFile: string;
+    stage: string;
+    percent: number | null;
+    items: { id: string; name: string; status: 'pending' | 'active' | 'success' | 'error'; error?: string }[];
+  } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
@@ -298,6 +309,22 @@ export function BrandManagement({
           }
 
           if (totalOps > 0 && targetBrandId) {
+            const trackerItems = [
+              ...replacements.map((r) => ({ id: r.mediaId, name: r.title, status: 'pending' as const })),
+              ...renames.map(([id, t]) => ({ id, name: t, status: 'pending' as const })),
+              ...additions.map((a) => ({ id: a.tempId, name: a.title, status: 'pending' as const })),
+              ...removedIds.map((id) => ({ id, name: editingBrandMedia.find((m) => m.id === id)?.title || id, status: 'pending' as const })),
+            ];
+            setMediaSaveDialog({
+              open: true,
+              brandName: trimmedName,
+              total: totalOps,
+              completed: 0,
+              currentFile: trackerItems[0]?.name || '',
+              stage: 'Preparing media...',
+              percent: 5,
+              items: trackerItems,
+            });
             setUploadProgress(5);
 
             // 1. Replacements: upload new file FIRST before updating Firestore metadata or removing old blob
@@ -338,6 +365,7 @@ export function BrandManagement({
               if (existing.storagePath !== uploaded.storagePath) {
                 await deleteBrandMediaBlob(existing);
               }
+              invalidateBrandMediaCache(rep.mediaId);
               // Immediately clear completed replacement so a retry never re-uploads it
               setMediaDraft((prev) => {
                 const nextRep = { ...prev.replacements };
@@ -419,6 +447,7 @@ export function BrandManagement({
               setUploadStatusText(`Removing "${existing.title}"...`);
               await deleteDoc(doc(db, 'brandMedia', removeId));
               await deleteBrandMediaBlob(existing);
+              invalidateBrandMediaCache(removeId);
               setMediaDraft((prev) => ({
                 ...prev,
                 removedIds: prev.removedIds.filter((id) => id !== removeId),
@@ -439,6 +468,7 @@ export function BrandManagement({
           setSaving(false);
           setUploadProgress(null);
           setUploadStatusText(null);
+          setMediaSaveDialog(null);
         }
       },
     });
@@ -791,6 +821,61 @@ export function BrandManagement({
           })
         )}
       </div>
+
+      {mediaSaveDialog?.open && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Saving brand media"
+        >
+          <div className="w-full max-w-md bg-[var(--lc-surface)] border border-[var(--lc-border-strong)] rounded-2xl p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h3 className="font-display text-base font-bold text-[var(--lc-text)]">
+                  Saving Brand Media
+                </h3>
+                <p className="text-xs text-[var(--lc-text-muted)] mt-0.5">
+                  {mediaSaveDialog.brandName} · {mediaSaveDialog.completed} / {mediaSaveDialog.total} completed
+                </p>
+              </div>
+              <span className="text-xs font-mono-tabular font-bold text-[var(--lc-accent-text)]">
+                {uploadProgress !== null ? `${Math.round(uploadProgress)}%` : '...'}
+              </span>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="text-xs text-[var(--lc-text)] truncate font-medium">
+                {uploadStatusText || mediaSaveDialog.stage}
+              </div>
+              <div className="h-2 w-full rounded-full bg-[var(--lc-header)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--lc-accent)] transition-all duration-150"
+                  style={{ width: `${Math.min(100, Math.max(4, uploadProgress ?? 10))}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="max-h-40 overflow-y-auto space-y-1.5 pr-1">
+              {mediaSaveDialog.items.map((it, idx) => (
+                <div
+                  key={it.id}
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[var(--lc-surface-alt)] border border-[var(--lc-border)] text-xs"
+                >
+                  <span className="truncate text-[var(--lc-text)]">{idx + 1}. {it.name}</span>
+                  <span className="text-[10px] font-semibold text-[var(--lc-text-subtle)] shrink-0 uppercase">
+                    {it.status}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <p className="text-[11px] text-[var(--lc-text-subtle)]">
+              Please keep the app open until uploads finish. Closing is disabled to prevent partial saves.
+            </p>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

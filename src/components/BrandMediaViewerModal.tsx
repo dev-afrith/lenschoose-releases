@@ -56,6 +56,7 @@ export function BrandMediaViewerModal({
 }: BrandMediaViewerModalProps) {
   const [selectedId, setSelectedId] = useState<string | null>(items[0]?.id ?? null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
 
   // Resolved URL state (released strictly on item change/unmount)
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
@@ -518,6 +519,7 @@ export function BrandMediaViewerModal({
       onTouchCancel={(e) => e.stopPropagation()}
     >
       {/* Top Bar */}
+      {controlsVisible && (
       <div className="flex items-center justify-between gap-2 px-3 py-2.5 sm:px-5 border-b border-slate-800 bg-slate-950/90 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
           {mode === 'image' ? (
@@ -595,6 +597,7 @@ export function BrandMediaViewerModal({
           </button>
         </div>
       </div>
+      )}
 
       {/* Main Viewport */}
       <div
@@ -609,6 +612,11 @@ export function BrandMediaViewerModal({
         onDoubleClick={() =>
           scale > 1.05 ? resetZoom() : applyScale(mode === 'image' ? 2.5 : 2)
         }
+        onClick={() => {
+          if (mode === 'image' && scale <= 1.05) {
+            setControlsVisible((v) => !v);
+          }
+        }}
       >
         {items.length === 0 ? (
           <div className="text-center p-8 space-y-2 max-w-sm">
@@ -912,7 +920,7 @@ export function BrandMediaViewerModal({
       )}
 
       {/* Item Selector Strip (explicitly touch-pan-x so horizontal scroll works on Android WebView!) */}
-      {!isFullscreen && items.length > 1 && (
+      {controlsVisible && !isFullscreen && items.length > 1 && (
         <div
           ref={selectorStripRef}
           onTouchStart={(e) => e.stopPropagation()}

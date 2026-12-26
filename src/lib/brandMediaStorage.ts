@@ -632,12 +632,89 @@ export async function uploadBrandMediaBlob(params: {
 export interface ResolvedMediaSource {
   url: string;
   expiresAtMs?: number;
+  fromCache?: boolean;
   revoke: () => void;
+}
+
+// Bounded session-scoped in-memory image cache (never persisted to disk or shared across accounts).
+const IMAGE_CACHE_MAX_ITEMS = 20;
+const IMAGE_CACHE_MAX_BYTES = 25 * 1024 * 1024; // 25 MiB cap
+interface CachedImageEntry {
+  key: string;
+  mediaId: string;
+  objectUrl: string;
+  sizeBytes: number;
+  lastAccess: number;
+}
+const imageMemoryCache = new Map<string, CachedImageEntry>();
+const inFlightImageRequests = new Map<string, Promise<ResolvedMediaSource>>();
+let imageMemoryCacheBytes = 0;
+
+function buildImageCacheKey(uid: string, item: BrandMediaItem): string {
+  return `${uid}|${item.id}|${item.storagePath}`;
+}
+
+function evictIfNeeded(incomingBytes: number): void {
+  while (
+    imageMemoryCache.size > 0 &&
+    (imageMemoryCache.size >= IMAGE_CACHE_MAX_ITEMS ||
+      imageMemoryCacheBytes + incomingBytes > IMAGE_CACHE_MAX_BYTES)
+  ) {
+    let oldestKey: string | null = null;
+    let oldestTime = Infinity;
+    for (const [k, v] of imageMemoryCache.entries()) {
+      if (v.lastAccess < oldestTime) {
+        oldestTime = v.lastAccess;
+        oldestKey = k;
+      }
+    }
+    if (!oldestKey) break;
+    const evicted = imageMemoryCache.get(oldestKey)!;
+    imageMemoryCache.delete(oldestKey);
+    imageMemoryCacheBytes = Math.max(0, imageMemoryCacheBytes - evicted.sizeBytes);
+    try {
+      URL.revokeObjectURL(evicted.objectUrl);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function invalidateBrandMediaCache(mediaId?: string): void {
+  if (!mediaId) {
+    clearAllBrandMediaCache();
+    return;
+  }
+  for (const [key, entry] of imageMemoryCache.entries()) {
+    if (entry.mediaId === mediaId) {
+      imageMemoryCache.delete(key);
+      imageMemoryCacheBytes = Math.max(0, imageMemoryCacheBytes - entry.sizeBytes);
+      try {
+        URL.revokeObjectURL(entry.objectUrl);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function clearAllBrandMediaCache(): void {
+  for (const entry of imageMemoryCache.values()) {
+    try {
+      URL.revokeObjectURL(entry.objectUrl);
+    } catch {
+      // ignore
+    }
+  }
+  imageMemoryCache.clear();
+  inFlightImageRequests.clear();
+  imageMemoryCacheBytes = 0;
 }
 
 /**
  * Resolves a playable/displayable URL for a BrandMediaItem.
- * Caller MUST invoke `revoke()` when done to release object URLs and prevent memory leaks.
+ * For images served via Backblaze B2, caches decoded blobs strictly in session memory
+ * keyed by (uid | mediaId | storagePath) so repeated opens are instant while respecting auth.
  */
 export async function resolveBrandMediaSource(item: BrandMediaItem): Promise<ResolvedMediaSource> {
   if (item.storageProvider === 'local-test') {
@@ -660,25 +737,83 @@ export async function resolveBrandMediaSource(item: BrandMediaItem): Promise<Res
     if (!currentUser) {
       throw new Error('Sign in required to access brand media.');
     }
-    const idToken = await currentUser.getIdToken();
-    const res = await fetch(
-      `${REMOTE_ENDPOINT}/media/sign?mediaId=${encodeURIComponent(item.id)}`,
-      {
-        headers: { Authorization: `Bearer ${idToken}` },
-      },
-    );
-    if (!res.ok) {
-      throw new Error('You are not authorized to access this media or it is unavailable.');
+
+    const cacheKey = buildImageCacheKey(currentUser.uid, item);
+
+    // Instant session cache hit for unchanged authorized images
+    if (item.type === 'image') {
+      const cached = imageMemoryCache.get(cacheKey);
+      if (cached) {
+        cached.lastAccess = Date.now();
+        return {
+          url: cached.objectUrl,
+          fromCache: true,
+          // Keep cached objectUrl alive; evicted/cleared strictly on replace/delete/logout
+          revoke: () => {},
+        };
+      }
+      const pending = inFlightImageRequests.get(cacheKey);
+      if (pending) return pending;
     }
-    const data = (await res.json()) as { url?: string; expiresAtMs?: number };
-    if (!data.url || !data.url.startsWith('https://')) {
-      throw new Error('Invalid media URL returned by server.');
+
+    const fetchPromise = (async (): Promise<ResolvedMediaSource> => {
+      const idToken = await currentUser.getIdToken();
+      const res = await fetch(
+        `${REMOTE_ENDPOINT}/media/sign?mediaId=${encodeURIComponent(item.id)}`,
+        {
+          headers: { Authorization: `Bearer ${idToken}` },
+        },
+      );
+      if (!res.ok) {
+        throw new Error('You are not authorized to access this media or it is unavailable.');
+      }
+      const data = (await res.json()) as { url?: string; expiresAtMs?: number };
+      if (!data.url || !data.url.startsWith('https://')) {
+        throw new Error('Invalid media URL returned by server.');
+      }
+
+      if (item.type === 'image') {
+        const imgRes = await fetch(data.url);
+        if (!imgRes.ok) {
+          throw new Error('Unable to load image. Please try again.');
+        }
+        const blob = await imgRes.blob();
+        if (blob.size > 0 && blob.size <= IMAGE_CACHE_MAX_BYTES) {
+          evictIfNeeded(blob.size);
+          const objectUrl = URL.createObjectURL(blob);
+          imageMemoryCache.set(cacheKey, {
+            key: cacheKey,
+            mediaId: item.id,
+            objectUrl,
+            sizeBytes: blob.size,
+            lastAccess: Date.now(),
+          });
+          imageMemoryCacheBytes += blob.size;
+          return {
+            url: objectUrl,
+            expiresAtMs: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined,
+            fromCache: false,
+            revoke: () => {},
+          };
+        }
+      }
+
+      return {
+        url: data.url,
+        expiresAtMs: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined,
+        fromCache: false,
+        revoke: () => {},
+      };
+    })();
+
+    if (item.type === 'image') {
+      inFlightImageRequests.set(cacheKey, fetchPromise);
+      fetchPromise.finally(() => {
+        inFlightImageRequests.delete(cacheKey);
+      });
     }
-    return {
-      url: data.url,
-      expiresAtMs: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined,
-      revoke: () => {},
-    };
+
+    return fetchPromise;
   }
 
   if (item.downloadUrl && item.downloadUrl.startsWith('https://')) {

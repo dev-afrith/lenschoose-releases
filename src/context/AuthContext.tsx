@@ -42,6 +42,7 @@ import {
   loadOfflineSnapshotAsync,
   saveOfflineSnapshot,
 } from '../lib/offlineCache';
+import { clearAllBrandMediaCache } from '../lib/brandMediaStorage';
 import {
   type ApprovalStatus,
   type BenefitImage,
@@ -316,6 +317,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       setAuthError(null);
       if (!firebaseUser) {
+        clearAllBrandMediaCache();
         setUser(null);
         setIsActualAdmin(false);
         setApprovalStatus(null);
@@ -444,6 +446,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     if (!isActualAdmin && approvalStatus !== 'approved') {
+      clearAllBrandMediaCache();
       setBrands([]);
       setBrandMedia([]);
       setBenefits([]);

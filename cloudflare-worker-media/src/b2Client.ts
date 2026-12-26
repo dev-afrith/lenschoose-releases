@@ -120,6 +120,19 @@ export async function uploadStreamToB2(params: {
     authorizationToken: string;
   };
 
+  // Use FixedLengthStream when available so Cloudflare Workers preserves exact Content-Length
+  // instead of switching to Transfer-Encoding: chunked (which Backblaze B2 rejects with HTTP 400).
+  let uploadBody: BodyInit = body;
+  const hasFixedLength = typeof (globalThis as { FixedLengthStream?: unknown }).FixedLengthStream === 'function';
+  if (hasFixedLength && Number.isFinite(contentLength) && contentLength > 0) {
+    const FixedLenCtor = (globalThis as unknown as {
+      FixedLengthStream: new (expectedLength: number) => { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
+    }).FixedLengthStream;
+    const { readable, writable } = new FixedLenCtor(contentLength);
+    body.pipeTo(writable).catch(() => {});
+    uploadBody = readable;
+  }
+
   const upRes = await fetch(uploadTarget.uploadUrl, {
     method: 'POST',
     headers: {
@@ -130,11 +143,20 @@ export async function uploadStreamToB2(params: {
       // Required for zero-buffer streaming uploads on Cloudflare Workers Free CPU budget
       'X-Bz-Content-Sha1': 'do_not_verify',
     },
-    body,
+    body: uploadBody,
   });
 
   if (!upRes.ok) {
-    throw new Error(`B2 file upload failed (${upRes.status}).`);
+    let detail = '';
+    try {
+      const errJson = (await upRes.json()) as { code?: string; message?: string };
+      const code = errJson.code ? String(errJson.code).slice(0, 64) : '';
+      const msg = errJson.message ? String(errJson.message).slice(0, 200) : '';
+      detail = code || msg ? ` [${code}${code && msg ? ': ' : ''}${msg}]` : '';
+    } catch {
+      detail = '';
+    }
+    throw new Error(`B2 file upload failed (${upRes.status})${detail}.`);
   }
 
   const uploaded = (await upRes.json()) as {
