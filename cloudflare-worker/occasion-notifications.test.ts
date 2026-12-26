@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   ANNUAL_OCCASION_DATES,
   buildOccasionNotificationId,
+  calculateGoodFridayDate,
   getIstDateString,
   getUnresolvedAnnualOccasionsForYear,
   OCCASION_TEMPLATES,
@@ -149,7 +150,7 @@ async function run() {
   });
 
   await check('Provisional moon-sighting dates are safely skipped and never sent', async () => {
-    for (const d of ['2027-03-10', '2027-05-17', '2027-06-16']) {
+    for (const d of ['2027-03-10', '2027-05-17', '2027-06-15']) {
       const m = makeMockDeps();
       const res = await runOccasionNotificationSweep({
         scheduledTimeMs: Date.parse(`${d}T02:30:00Z`),
@@ -332,11 +333,55 @@ async function run() {
       assert.equal(resolveOccasionsForDate(`${yr}-10-02`).confirmed[0].id, 'gandhi_jayanti');
       assert.equal(resolveOccasionsForDate(`${yr}-12-25`).confirmed[0].id, 'christmas');
       const unresolved = getUnresolvedAnnualOccasionsForYear(yr);
-      assert.equal(unresolved.length, 11);
+      assert.equal(unresolved.length, 10);
     }
     // 2027 has 4 provisional lunar observances unresolved
     const unresolved2027 = getUnresolvedAnnualOccasionsForYear(2027).sort();
     assert.deepEqual(unresolved2027, ['bakrid', 'milad_un_nabi', 'muharram', 'ramzan']);
+  });
+
+  await check('Algorithmic Good Friday resolves accurately for 2027–2030', () => {
+    assert.equal(calculateGoodFridayDate(2027), '2027-03-26');
+    assert.equal(calculateGoodFridayDate(2028), '2028-04-14');
+    assert.equal(calculateGoodFridayDate(2029), '2029-03-30');
+    assert.equal(calculateGoodFridayDate(2030), '2030-04-19');
+    assert.equal(resolveOccasionsForDate('2028-04-14').confirmed[0].id, 'good_friday');
+  });
+
+  await check('Full 365-day 2027 simulation at 08:00 AM IST verifies all 18 occasions & zero reads on normal days', async () => {
+    const m = makeMockDeps();
+    const sentOccasionIds: string[] = [];
+    const skippedOccasionIds: string[] = [];
+    const startUtc = Date.UTC(2027, 0, 1, 2, 30, 0);
+    for (let day = 0; day < 365; day++) {
+      const ts = startUtc + day * 86400 * 1000;
+      const res = await runOccasionNotificationSweep({ scheduledTimeMs: ts, deps: m.deps });
+      sentOccasionIds.push(...res.matchedConfirmed.map((id) => id.replace(/^occasion_/, '').replace(/_\d{4}-\d{2}-\d{2}$/, '')));
+      skippedOccasionIds.push(...res.skippedProvisional.map((s) => s.notificationId.replace(/^occasion_/, '').replace(/_\d{4}-\d{2}-\d{2}$/, '')));
+    }
+    assert.equal(sentOccasionIds.length, 14, '14 confirmed occasions in 2027');
+    assert.deepEqual(skippedOccasionIds.sort(), ['bakrid', 'milad_un_nabi', 'muharram', 'ramzan']);
+    assert.equal(m.claimed.size, 14);
+  });
+
+  await check('December 1st logs next-year unresolved annual occasions with zero Firestore reads & handles zero eligible recipients', async () => {
+    const m = makeMockDeps();
+    m.deps.listUsers = async () => [];
+    const dec1 = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-12-01T02:30:00Z'),
+      deps: m.deps,
+    });
+    assert.equal(dec1.matchedConfirmed.length, 0);
+    assert.equal(dec1.unresolvedNextYearOccasions?.length, 10);
+    assert.equal(m.getReads(), 0);
+
+    const jan1 = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2028-01-01T02:30:00Z'),
+      deps: m.deps,
+    });
+    assert.equal(jan1.deliveries[0].eligibleUserCount, 0);
+    assert.equal(jan1.deliveries[0].uniqueTokenCount, 0);
+    assert.equal(m.sentTokens.length, 0);
   });
 
   console.log(`\nALL ${passed} OCCASION NOTIFICATION TEST SUITES PASSED.`);

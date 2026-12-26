@@ -17,6 +17,7 @@
 import {
   type AnnualOccasionDate,
   getIstDateString,
+  getUnresolvedAnnualOccasionsForYear,
   resolveOccasionsForDate,
   type ResolvedOccasion,
 } from './occasion-calendar';
@@ -89,6 +90,7 @@ export interface OccasionSweepResult {
   dryRun: boolean;
   matchedConfirmed: string[];
   skippedProvisional: { notificationId: string; source: string; note?: string }[];
+  unresolvedNextYearOccasions?: string[];
   deliveries: OccasionDeliveryStats[];
 }
 
@@ -130,6 +132,16 @@ export async function runOccasionNotificationSweep(params: {
   const istDate = overrideIstDate || getIstDateString(scheduledTimeMs);
   const { confirmed, provisional } = resolveOccasionsForDate(istDate, annualMap);
 
+  // Annual advance warning on December 1st (zero Firestore reads)
+  let unresolvedNextYearOccasions: string[] | undefined;
+  if (istDate.endsWith('-12-01')) {
+    const nextYear = Number(istDate.slice(0, 4)) + 1;
+    const missing = getUnresolvedAnnualOccasionsForYear(nextYear, annualMap);
+    if (missing.length > 0) {
+      unresolvedNextYearOccasions = missing;
+    }
+  }
+
   const result: OccasionSweepResult = {
     istDate,
     dryRun,
@@ -139,6 +151,7 @@ export async function runOccasionNotificationSweep(params: {
       source: o.source,
       note: o.note,
     })),
+    ...(unresolvedNextYearOccasions ? { unresolvedNextYearOccasions } : {}),
     deliveries: [],
   };
 
