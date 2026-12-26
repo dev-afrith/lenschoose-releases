@@ -190,6 +190,7 @@ export function BrandManagement({
     const hasMediaChanges =
       mediaDraft.additions.length > 0 ||
       Object.keys(mediaDraft.replacements).length > 0 ||
+      Object.keys(mediaDraft.renames).length > 0 ||
       mediaDraft.removedIds.length > 0;
     const hasUnsaved =
       !force &&
@@ -279,10 +280,12 @@ export function BrandManagement({
           }
 
           // Apply staged brand media operations strictly against targetBrandId
-          const additions = mediaDraft.additions;
+          const additions = [...mediaDraft.additions];
           const replacements = Object.values(mediaDraft.replacements);
-          const removedIds = mediaDraft.removedIds;
-          const totalOps = additions.length + replacements.length + removedIds.length;
+          const renames = Object.entries(mediaDraft.renames);
+          const removedIds = [...mediaDraft.removedIds];
+          const totalOps =
+            additions.length + replacements.length + renames.length + removedIds.length;
           let completedOps = 0;
 
           const isLocalTestHost =
@@ -335,11 +338,37 @@ export function BrandManagement({
               if (existing.storagePath !== uploaded.storagePath) {
                 await deleteBrandMediaBlob(existing);
               }
+              // Immediately clear completed replacement so a retry never re-uploads it
+              setMediaDraft((prev) => {
+                const nextRep = { ...prev.replacements };
+                delete nextRep[rep.mediaId];
+                return { ...prev, replacements: nextRep };
+              });
               completedOps += 1;
               setUploadProgress((completedOps / totalOps) * 100);
             }
 
-            // 2. Additions
+            // 1b. Renames (metadata-only — ZERO B2 re-upload, preserves storagePath!)
+            for (const [renameId, nextTitle] of renames) {
+              const existing = editingBrandMedia.find((m) => m.id === renameId);
+              if (!existing || existing.brandId !== targetBrandId) continue;
+              const trimmedTitle = nextTitle.trim().slice(0, 120);
+              if (!trimmedTitle) continue;
+              setUploadStatusText(`Renaming "${existing.title}"...`);
+              await updateDoc(doc(db, 'brandMedia', renameId), {
+                title: trimmedTitle,
+                updatedAt: serverTimestamp(),
+              });
+              setMediaDraft((prev) => {
+                const nextRen = { ...prev.renames };
+                delete nextRen[renameId];
+                return { ...prev, renames: nextRen };
+              });
+              completedOps += 1;
+              setUploadProgress((completedOps / totalOps) * 100);
+            }
+
+            // 2. Additions (remove each completed item immediately so a retry never duplicates!)
             let nextSortOrder =
               editingBrandMedia.reduce((max, item) => Math.max(max, item.sortOrder), 0) + 1;
             for (const add of additions) {
@@ -375,6 +404,10 @@ export function BrandManagement({
                 docPayload.durationSeconds = uploaded.durationSeconds;
               }
               await setDoc(mediaRef, docPayload);
+              setMediaDraft((prev) => ({
+                ...prev,
+                additions: prev.additions.filter((a) => a.tempId !== add.tempId),
+              }));
               completedOps += 1;
               setUploadProgress((completedOps / totalOps) * 100);
             }
@@ -386,6 +419,10 @@ export function BrandManagement({
               setUploadStatusText(`Removing "${existing.title}"...`);
               await deleteDoc(doc(db, 'brandMedia', removeId));
               await deleteBrandMediaBlob(existing);
+              setMediaDraft((prev) => ({
+                ...prev,
+                removedIds: prev.removedIds.filter((id) => id !== removeId),
+              }));
               completedOps += 1;
               setUploadProgress((completedOps / totalOps) * 100);
             }

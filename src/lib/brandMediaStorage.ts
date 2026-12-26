@@ -9,6 +9,9 @@ export const BRAND_MEDIA_ALLOWED_IMAGE_MIMES = [
   'image/webp',
   'image/jpeg',
   'image/png',
+  'image/bmp',
+  'image/heic',
+  'image/heif',
 ] as const;
 
 export const BRAND_MEDIA_ALLOWED_VIDEO_MIMES = [
@@ -104,7 +107,12 @@ async function detectMagicMimeType(file: Blob): Promise<string | null> {
       return 'video/webm';
     }
 
-    // ISO BMFF (MP4 / QuickTime MOV): bytes 4..7 == 'ftyp'
+    // BMP: 42 4D ('BM')
+    if (header[0] === 0x42 && header[1] === 0x4d) {
+      return 'image/bmp';
+    }
+
+    // ISO BMFF (MP4 / QuickTime MOV / HEIC / HEIF): bytes 4..7 == 'ftyp'
     if (
       header.length >= 12 &&
       header[4] === 0x66 &&
@@ -113,11 +121,30 @@ async function detectMagicMimeType(file: Blob): Promise<string | null> {
       header[7] === 0x70
     ) {
       const brand = String.fromCharCode(header[8], header[9], header[10], header[11]);
+      if (brand === 'heic' || brand === 'heix' || brand === 'hevc' || brand === 'hevx') {
+        return 'image/heic';
+      }
+      if (brand === 'mif1' || brand === 'msf1' || brand === 'heif') {
+        return 'image/heif';
+      }
       if (brand === 'qt  ') return 'video/quicktime';
       return 'video/mp4';
     }
 
     return null;
+  } catch {
+    return null;
+  }
+}
+
+export async function computeFileSha256Hex(file: Blob): Promise<string | null> {
+  try {
+    if (typeof crypto === 'undefined' || !crypto.subtle) return null;
+    const buf = await file.arrayBuffer();
+    const digest = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
   } catch {
     return null;
   }
@@ -145,7 +172,7 @@ export async function validateMediaFile(
     if (!detected || !(BRAND_MEDIA_ALLOWED_IMAGE_MIMES as readonly string[]).includes(detected)) {
       return {
         valid: false,
-        error: `Unsupported or invalid image file "${file.name}". Allowed: WebP, JPEG, PNG.`,
+        error: `We couldn't use "${file.name}". Please choose a standard JPEG, PNG, WebP, BMP, or HEIC/HEIF photo.`,
       };
     }
     return { valid: true, verifiedMime: detected };
@@ -154,13 +181,13 @@ export async function validateMediaFile(
   if (!detected || !(BRAND_MEDIA_ALLOWED_VIDEO_MIMES as readonly string[]).includes(detected)) {
     return {
       valid: false,
-      error: `Unsupported or invalid video file "${file.name}". Allowed: MP4 (H.264 video + AAC-LC audio).`,
+      error: `We couldn't use "${file.name}". Please choose an MP4 video with sound so it plays on all Android phones.`,
     };
   }
   if (detected !== 'video/mp4') {
     return {
       valid: false,
-      error: `Video "${file.name}" must be MP4 (H.264 video + AAC-LC audio) for reliable Android 8+ playback with sound.`,
+      error: `"${file.name}" isn't in MP4 format. Please save or convert it to MP4 (H.264 video with sound) and try again.`,
     };
   }
   const codecCheck = await inspectMp4Codecs(file);
@@ -209,7 +236,7 @@ async function inspectMp4Codecs(file: Blob): Promise<{ ok: true } | { ok: false;
       return {
         ok: false,
         error:
-          'Incompatible video codec detected (HEVC/VP9/AV1). Convert to MP4 (H.264 video + AAC-LC audio) for Android 8+ compatibility.',
+          'This video uses a format (HEVC/VP9/AV1) that may not play on older Android phones. Please convert it to standard MP4 (H.264 video with sound) and try again.',
       };
     }
 

@@ -1,16 +1,20 @@
 import {
+  Check,
   Film,
   Image as ImageIcon,
   Info,
   Loader2,
+  Pencil,
   Plus,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import {
   BRAND_MEDIA_MAX_IMAGE_BYTES,
   BRAND_MEDIA_MAX_VIDEO_BYTES,
+  computeFileSha256Hex,
   deriveMediaTitleFromFilename,
   formatMediaBytes,
   isRemoteStorageConfigured,
@@ -23,6 +27,7 @@ export interface StagedMediaAddition {
   type: BrandMediaType;
   file: File;
   verifiedMime: string;
+  contentHash?: string | null;
   title: string;
   previewUrl: string;
 }
@@ -38,6 +43,7 @@ export interface StagedMediaReplacement {
 export interface BrandMediaDraftState {
   additions: StagedMediaAddition[];
   replacements: Record<string, StagedMediaReplacement>;
+  renames: Record<string, string>;
   removedIds: string[];
 }
 
@@ -45,6 +51,7 @@ export function createEmptyMediaDraft(): BrandMediaDraftState {
   return {
     additions: [],
     replacements: {},
+    renames: {},
     removedIds: [],
   };
 }
@@ -86,6 +93,8 @@ export function BrandMediaFormSection({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [replacingMediaId, setReplacingMediaId] = useState<string | null>(null);
+  const [editingTitleKey, setEditingTitleKey] = useState<string | null>(null);
+  const [editingTitleValue, setEditingTitleValue] = useState('');
 
   const imageAddInputRef = useRef<HTMLInputElement | null>(null);
   const videoAddInputRef = useRef<HTMLInputElement | null>(null);
@@ -127,6 +136,15 @@ export function BrandMediaFormSection({
         errors.push(`Unable to read "${file.name}" from device storage. Please pick the file again.`);
         continue;
       }
+      const contentHash = await computeFileSha256Hex(materializedFile);
+      if (
+        contentHash &&
+        (draft.additions.some((a) => a.contentHash === contentHash) ||
+          validAdditions.some((a) => a.contentHash === contentHash))
+      ) {
+        errors.push(`"${file.name}" is already added and was skipped to avoid a duplicate.`);
+        continue;
+      }
       const tempId = `tmp_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       const previewUrl = URL.createObjectURL(materializedFile);
       validAdditions.push({
@@ -134,6 +152,7 @@ export function BrandMediaFormSection({
         type,
         file: materializedFile,
         verifiedMime: check.verifiedMime,
+        contentHash,
         title: deriveMediaTitleFromFilename(
           file.name,
           type === 'image' ? 'Brand Image' : 'Brand Video',
@@ -249,15 +268,55 @@ export function BrandMediaFormSection({
     });
   };
 
+  const startRename = (key: string, currentTitle: string) => {
+    setEditingTitleKey(key);
+    setEditingTitleValue(currentTitle);
+  };
+
+  const cancelRename = () => {
+    setEditingTitleKey(null);
+    setEditingTitleValue('');
+  };
+
+  const commitRenameExisting = (item: BrandMediaItem) => {
+    const trimmed = editingTitleValue.trim().slice(0, 120);
+    if (!trimmed) return;
+    onChangeDraft((prev) => {
+      const nextRenames = { ...prev.renames };
+      const nextReplacements = { ...prev.replacements };
+      if (nextReplacements[item.id]) {
+        nextReplacements[item.id] = { ...nextReplacements[item.id], title: trimmed };
+      } else if (trimmed === item.title) {
+        delete nextRenames[item.id];
+      } else {
+        nextRenames[item.id] = trimmed;
+      }
+      return { ...prev, renames: nextRenames, replacements: nextReplacements };
+    });
+    cancelRename();
+  };
+
+  const commitRenameAddition = (tempId: string) => {
+    const trimmed = editingTitleValue.trim().slice(0, 120);
+    if (!trimmed) return;
+    onChangeDraft((prev) => ({
+      ...prev,
+      additions: prev.additions.map((a) => (a.tempId === tempId ? { ...a, title: trimmed } : a)),
+    }));
+    cancelRename();
+  };
+
   const renderMediaRow = (item: BrandMediaItem) => {
     const replacement = draft.replacements[item.id];
+    const displayTitle = replacement ? replacement.title : draft.renames[item.id] ?? item.title;
+    const isEditingThis = editingTitleKey === `ex_${item.id}`;
     const isVideo = item.type === 'video';
     return (
       <div
         key={item.id}
         className="flex items-center justify-between gap-2 p-2 rounded-lg border border-[var(--lc-border)] bg-[var(--lc-surface-alt)]"
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           <div className="w-8 h-8 rounded bg-[var(--lc-header)] flex items-center justify-center shrink-0">
             {isVideo ? (
               <Film className="w-4 h-4 text-[var(--lc-accent-text)]" />
@@ -265,54 +324,109 @@ export function BrandMediaFormSection({
               <ImageIcon className="w-4 h-4 text-[var(--lc-accent-text)]" />
             )}
           </div>
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-[var(--lc-text)] truncate">
-              {replacement ? replacement.title : item.title}
-            </div>
-            <div className="text-[10px] text-[var(--lc-text-subtle)] truncate">
-              {replacement
-                ? `Replacement staged · ${formatMediaBytes(replacement.file.size)}`
-                : `${formatMediaBytes(item.sizeBytes)}${
-                    item.storageProvider === 'local-test' ? ' · Local test' : ''
-                  }`}
-            </div>
+          <div className="min-w-0 flex-1">
+            {isEditingThis ? (
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={editingTitleValue}
+                  onChange={(e) => setEditingTitleValue(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitRenameExisting(item);
+                    } else if (e.key === 'Escape') {
+                      cancelRename();
+                    }
+                  }}
+                  aria-label="Edit media display name"
+                  className="w-full min-w-0 h-7 px-2 rounded border border-[var(--lc-accent)] bg-[var(--lc-input)] text-xs text-[var(--lc-text)] focus:outline-none"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  onClick={() => commitRenameExisting(item)}
+                  aria-label="Save media name"
+                  className="p-1 text-emerald-600 hover:bg-emerald-500/10 rounded shrink-0"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelRename}
+                  aria-label="Cancel rename"
+                  className="p-1 text-[var(--lc-text-subtle)] hover:bg-[var(--lc-hover)] rounded shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="text-xs font-medium text-[var(--lc-text)] truncate">
+                  {displayTitle}
+                </div>
+                <div className="text-[10px] text-[var(--lc-text-subtle)] truncate">
+                  {replacement
+                    ? `Replacement staged · ${formatMediaBytes(replacement.file.size)}`
+                    : draft.renames[item.id]
+                      ? `Rename staged · ${formatMediaBytes(item.sizeBytes)}`
+                      : `${formatMediaBytes(item.sizeBytes)}${
+                          item.storageProvider === 'local-test' ? ' · Local test' : ''
+                        }`}
+                </div>
+              </>
+            )}
           </div>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => handleReplaceTrigger(item.id)}
-            title="Replace media"
-            className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-[var(--lc-text)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded disabled:opacity-50"
-          >
-            <RefreshCw className="w-3 h-3" />
-            <span className="hidden sm:inline">Replace</span>
-          </button>
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={() => handleRemoveExisting(item.id)}
-            title="Remove media"
-            aria-label={`Remove ${item.title}`}
-            className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded disabled:opacity-50"
-          >
-            <Trash2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        {!isEditingThis && (
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => startRename(`ex_${item.id}`, displayTitle)}
+              title="Rename media"
+              aria-label={`Rename ${displayTitle}`}
+              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-[var(--lc-accent-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-50"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => handleReplaceTrigger(item.id)}
+              title="Replace media"
+              className="inline-flex items-center gap-1 px-2 py-1 text-[10px] font-semibold text-[var(--lc-text)] bg-[var(--lc-surface)] hover:bg-[var(--lc-hover)] border border-[var(--lc-border-strong)] rounded disabled:opacity-50"
+            >
+              <RefreshCw className="w-3 h-3" />
+              <span className="hidden sm:inline">Replace</span>
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => handleRemoveExisting(item.id)}
+              title="Remove media"
+              aria-label={`Remove ${displayTitle}`}
+              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     );
   };
 
   const renderAdditionRow = (add: StagedMediaAddition) => {
     const isVideo = add.type === 'video';
+    const isEditingThis = editingTitleKey === `add_${add.tempId}`;
     return (
       <div
         key={add.tempId}
         className="flex items-center justify-between gap-2 p-2 rounded-lg border border-dashed border-[var(--lc-accent)] bg-[var(--lc-soft-bg)]"
       >
-        <div className="flex items-center gap-2 min-w-0">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
           {!isVideo ? (
             <img
               src={add.previewUrl}
@@ -324,24 +438,78 @@ export function BrandMediaFormSection({
               <Film className="w-4 h-4 text-[var(--lc-accent-text)]" />
             </div>
           )}
-          <div className="min-w-0">
-            <div className="text-xs font-medium text-[var(--lc-text)] truncate">
-              {add.title}
-            </div>
-            <div className="text-[10px] text-[var(--lc-accent-text)] truncate">
-              Pending upload · {formatMediaBytes(add.file.size)}
-            </div>
+          <div className="min-w-0 flex-1">
+            {isEditingThis ? (
+              <div className="flex items-center gap-1">
+                <input
+                  type="text"
+                  maxLength={120}
+                  value={editingTitleValue}
+                  onChange={(e) => setEditingTitleValue(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      commitRenameAddition(add.tempId);
+                    } else if (e.key === 'Escape') {
+                      cancelRename();
+                    }
+                  }}
+                  aria-label="Edit pending media name"
+                  className="w-full min-w-0 h-7 px-2 rounded border border-[var(--lc-accent)] bg-[var(--lc-input)] text-xs text-[var(--lc-text)] focus:outline-none"
+                  autoFocus
+                />
+                <button
+                  type="button"
+                  onClick={() => commitRenameAddition(add.tempId)}
+                  aria-label="Save media name"
+                  className="p-1 text-emerald-600 hover:bg-emerald-500/10 rounded shrink-0"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={cancelRename}
+                  aria-label="Cancel rename"
+                  className="p-1 text-[var(--lc-text-subtle)] hover:bg-[var(--lc-hover)] rounded shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="text-xs font-medium text-[var(--lc-text)] truncate">
+                  {add.title}
+                </div>
+                <div className="text-[10px] text-[var(--lc-accent-text)] truncate">
+                  Pending upload · {formatMediaBytes(add.file.size)}
+                </div>
+              </>
+            )}
           </div>
         </div>
-        <button
-          type="button"
-          disabled={disabled}
-          onClick={() => handleRemoveAddition(add.tempId)}
-          aria-label={`Remove staged ${add.title}`}
-          className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded shrink-0 disabled:opacity-50"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
+        {!isEditingThis && (
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => startRename(`add_${add.tempId}`, add.title)}
+              title="Rename pending media"
+              aria-label={`Rename staged ${add.title}`}
+              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-[var(--lc-accent-text)] hover:bg-[var(--lc-hover)] rounded disabled:opacity-50"
+            >
+              <Pencil className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => handleRemoveAddition(add.tempId)}
+              aria-label={`Remove staged ${add.title}`}
+              className="p-1.5 text-[var(--lc-text-subtle)] hover:text-red-600 dark:hover:text-red-300 hover:bg-[var(--lc-danger-bg)] rounded shrink-0 disabled:opacity-50"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     );
   };
@@ -400,7 +568,7 @@ export function BrandMediaFormSection({
       <input
         ref={imageAddInputRef}
         type="file"
-        accept="image/webp,image/jpeg,image/png"
+        accept="image/webp,image/jpeg,image/png,image/bmp,image/heic,image/heif"
         multiple
         className="hidden"
         onChange={(e) => {

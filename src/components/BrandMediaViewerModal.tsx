@@ -2,6 +2,8 @@ import { App as CapApp } from '@capacitor/app';
 import { Capacitor } from '@capacitor/core';
 import {
   AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
   Film,
   Image as ImageIcon,
   Loader2,
@@ -57,10 +59,14 @@ export function BrandMediaViewerModal({
 
   // Resolved URL state (released strictly on item change/unmount)
   const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
+  const [imageReady, setImageReady] = useState(false);
   const [loadingSource, setLoadingSource] = useState(false);
   const [sourceError, setSourceError] = useState<string | null>(null);
   const [retrySeq, setRetrySeq] = useState(0);
   const activeSourceRef = useRef<ResolvedMediaSource | null>(null);
+  const swipeNavStartRef = useRef<{ x: number; y: number } | null>(null);
+  const selectorStripRef = useRef<HTMLDivElement | null>(null);
+  const itemBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
 
   // Zoom / Pan state (shared pattern for both image & video)
   const [scale, setScale] = useState(1);
@@ -88,8 +94,31 @@ export function BrandMediaViewerModal({
   } | null>(null);
   const expiresAtMsRef = useRef<number | null>(null);
 
-  const selectedItem = items.find((i) => i.id === selectedId) ?? items[0] ?? null;
+  const selectedIndex = items.findIndex((i) => i.id === selectedId);
+  const safeIndex = selectedIndex >= 0 ? selectedIndex : 0;
+  const selectedItem = items[safeIndex] ?? null;
   const maxZoom = mode === 'image' ? MAX_IMG_ZOOM : MAX_VIDEO_ZOOM;
+
+  const goPrev = useCallback(() => {
+    if (items.length <= 1) return;
+    const prevIdx = (safeIndex - 1 + items.length) % items.length;
+    setSelectedId(items[prevIdx].id);
+  }, [items, safeIndex]);
+
+  const goNext = useCallback(() => {
+    if (items.length <= 1) return;
+    const nextIdx = (safeIndex + 1) % items.length;
+    setSelectedId(items[nextIdx].id);
+  }, [items, safeIndex]);
+
+  // Auto-scroll selected item into view in bottom horizontal selector bar
+  useEffect(() => {
+    if (!selectedItem) return;
+    const btn = itemBtnRefs.current.get(selectedItem.id);
+    if (btn) {
+      btn.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+    }
+  }, [selectedItem?.id]);
 
   // Keep selectedId valid if items update in real time while staff views
   useEffect(() => {
@@ -135,6 +164,7 @@ export function BrandMediaViewerModal({
     stopAndReleaseVideo();
     releaseActiveSource();
     setResolvedUrl(null);
+    setImageReady(false);
     setSourceError(null);
     setScale(1);
     setOffset({ x: 0, y: 0 });
@@ -294,6 +324,12 @@ export function BrandMediaViewerModal({
           ox: offset.x,
           oy: offset.y,
         };
+        swipeNavStartRef.current = null;
+      } else if (items.length > 1) {
+        swipeNavStartRef.current = {
+          x: e.touches[0].clientX,
+          y: e.touches[0].clientY,
+        };
       }
     }
   };
@@ -318,8 +354,21 @@ export function BrandMediaViewerModal({
     e.stopPropagation();
     if (e.touches.length < 2) pinchStartDistRef.current = null;
     if (e.touches.length === 0) {
+      if (swipeNavStartRef.current && scale <= 1.05 && items.length > 1) {
+        const endTouch = e.changedTouches[0];
+        if (endTouch) {
+          const dx = endTouch.clientX - swipeNavStartRef.current.x;
+          const dy = endTouch.clientY - swipeNavStartRef.current.y;
+          if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+            if (dx < 0) goNext();
+            else goPrev();
+          }
+        }
+      }
+      swipeNavStartRef.current = null;
       dragStartRef.current = null;
     } else if (e.touches.length === 1 && scale > 1) {
+      swipeNavStartRef.current = null;
       dragStartRef.current = {
         x: e.touches[0].clientX,
         y: e.touches[0].clientY,
@@ -594,24 +643,75 @@ export function BrandMediaViewerModal({
             </button>
           </div>
         ) : mode === 'image' && resolvedUrl && selectedItem ? (
-          <img
-            src={resolvedUrl}
-            alt={selectedItem.title}
-            draggable={false}
-            onError={() =>
-              setSourceError('Failed to display image. It may be corrupted or unsupported.')
-            }
-            style={{
-              transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
-              transition:
-                dragStartRef.current || pinchStartDistRef.current
-                  ? 'none'
-                  : 'transform 160ms ease-out',
-            }}
-            className={`max-w-full max-h-full object-contain ${
-              scale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'
-            }`}
-          />
+          <div className="w-full h-full flex items-center justify-center relative overflow-hidden">
+            {!imageReady && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-300 z-10 pointer-events-none">
+                <Loader2 className="w-7 h-7 animate-spin text-sky-400" />
+                <span className="text-xs">Loading image...</span>
+              </div>
+            )}
+            <img
+              src={resolvedUrl}
+              alt={selectedItem.title}
+              draggable={false}
+              onLoad={(e) => {
+                const imgEl = e.currentTarget;
+                if (typeof imgEl.decode === 'function') {
+                  void imgEl.decode().then(
+                    () => setImageReady(true),
+                    () => setImageReady(true),
+                  );
+                } else {
+                  setImageReady(true);
+                }
+              }}
+              onError={() => {
+                setImageReady(false);
+                setSourceError('Failed to display image. It may be corrupted or unsupported.');
+              }}
+              style={{
+                transform: `translate3d(${offset.x}px, ${offset.y}px, 0) scale(${scale})`,
+                transformOrigin: 'center center',
+                willChange: 'transform',
+                transition:
+                  dragStartRef.current || pinchStartDistRef.current
+                    ? 'none'
+                    : 'transform 160ms ease-out, opacity 150ms ease-out',
+              }}
+              className={`max-w-full max-h-full object-contain ${
+                imageReady ? 'opacity-100' : 'opacity-0'
+              } ${scale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'}`}
+            />
+            {items.length > 1 && (
+              <>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    goPrev();
+                  }}
+                  aria-label="Previous image"
+                  className="absolute left-2 sm:left-4 top-1/2 -translate-y-1/2 p-2 rounded-full bg-slate-900/80 hover:bg-slate-800 border border-slate-700 text-white z-20"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    goNext();
+                  }}
+                  aria-label="Next image"
+                  className="absolute right-2 sm:right-4 top-1/2 -translate-y-1/2 p-2 rounded-full bg-slate-900/80 hover:bg-slate-800 border border-slate-700 text-white z-20"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+                <div className="absolute bottom-2 left-1/2 -translate-x-1/2 px-2.5 py-0.5 rounded-full bg-slate-900/80 border border-slate-700 text-[11px] font-mono text-slate-200 z-20 pointer-events-none">
+                  {safeIndex + 1} / {items.length}
+                </div>
+              </>
+            )}
+          </div>
         ) : mode === 'video' && resolvedUrl ? (
           <div className="w-full h-full flex items-center justify-center overflow-hidden relative">
             <video
@@ -811,14 +911,26 @@ export function BrandMediaViewerModal({
         </div>
       )}
 
-      {/* Item Selector Strip (hidden in fullscreen when only 1 item or user maximized) */}
+      {/* Item Selector Strip (explicitly touch-pan-x so horizontal scroll works on Android WebView!) */}
       {!isFullscreen && items.length > 1 && (
-        <div className="flex items-center gap-2 px-3 py-2 bg-slate-950 border-t border-slate-800 overflow-x-auto shrink-0">
+        <div
+          ref={selectorStripRef}
+          onTouchStart={(e) => e.stopPropagation()}
+          onTouchMove={(e) => e.stopPropagation()}
+          onTouchEnd={(e) => e.stopPropagation()}
+          onTouchCancel={(e) => e.stopPropagation()}
+          style={{ touchAction: 'pan-x', WebkitOverflowScrolling: 'touch' }}
+          className="flex items-center gap-2 px-3 py-2 bg-slate-950 border-t border-slate-800 overflow-x-auto overflow-y-hidden touch-pan-x shrink-0"
+        >
           {items.map((item, idx) => {
             const active = item.id === selectedItem?.id;
             return (
               <button
                 key={item.id}
+                ref={(el) => {
+                  if (el) itemBtnRefs.current.set(item.id, el);
+                  else itemBtnRefs.current.delete(item.id);
+                }}
                 type="button"
                 onClick={() => setSelectedId(item.id)}
                 className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
@@ -832,7 +944,7 @@ export function BrandMediaViewerModal({
                 ) : (
                   <Film className="w-3.5 h-3.5 shrink-0" />
                 )}
-                <span className="max-w-[140px] truncate">{item.title || `${titleLabel} ${idx + 1}`}</span>
+                <span className="max-w-[160px] truncate">{item.title || `${titleLabel} ${idx + 1}`}</span>
               </button>
             );
           })}
