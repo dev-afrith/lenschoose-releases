@@ -73,7 +73,7 @@ export function BrandManagement({
     currentFile: string;
     stage: string;
     percent: number | null;
-    items: { id: string; name: string; status: 'pending' | 'active' | 'success' | 'error'; error?: string }[];
+    items: { id: string; name: string; status: 'pending' | 'active' | 'converting' | 'uploading' | 'done' | 'success' | 'error'; error?: string }[];
   } | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -311,7 +311,7 @@ export function BrandManagement({
           if (totalOps > 0 && targetBrandId) {
             const trackerItems = [
               ...replacements.map((r) => ({ id: r.mediaId, name: r.title, status: 'pending' as const })),
-              ...renames.map(([id, t]) => ({ id, name: t, status: 'pending' as const })),
+              ...renames.map(([id, t]) => ({ id: `ren_${id}`, name: t, status: 'pending' as const })),
               ...additions.map((a) => ({ id: a.tempId, name: a.title, status: 'pending' as const })),
               ...removedIds.map((id) => ({ id, name: editingBrandMedia.find((m) => m.id === id)?.title || id, status: 'pending' as const })),
             ];
@@ -331,13 +331,29 @@ export function BrandManagement({
             for (const rep of replacements) {
               const existing = editingBrandMedia.find((m) => m.id === rep.mediaId);
               if (!existing || existing.brandId !== targetBrandId) continue;
-              setUploadStatusText(`Replacing "${existing.title}"...`);
+              setUploadStatusText(
+                rep.needsTranscode ? `Converting "${existing.title}"...` : `Replacing "${existing.title}"...`,
+              );
+              setMediaSaveDialog((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      items: prev.items.map((it) =>
+                        it.id === rep.mediaId
+                          ? { ...it, status: rep.needsTranscode ? 'converting' : 'uploading' }
+                          : it,
+                      ),
+                    }
+                  : prev,
+              );
               const uploaded = await uploadBrandMediaBlob({
                 brandId: targetBrandId,
                 mediaId: rep.mediaId,
                 type: existing.type,
                 file: rep.file,
                 verifiedMime: rep.verifiedMime,
+                needsTranscode: rep.needsTranscode,
+                onStageChange: (stage) => setUploadStatusText(stage),
                 onProgress: (p) =>
                   setUploadProgress(((completedOps + p / 100) / totalOps) * 100),
               });
@@ -373,6 +389,17 @@ export function BrandManagement({
                 return { ...prev, replacements: nextRep };
               });
               completedOps += 1;
+              setMediaSaveDialog((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      completed: completedOps,
+                      items: prev.items.map((it) =>
+                        it.id === rep.mediaId ? { ...it, status: 'done' } : it,
+                      ),
+                    }
+                  : prev,
+              );
               setUploadProgress((completedOps / totalOps) * 100);
             }
 
@@ -393,6 +420,17 @@ export function BrandManagement({
                 return { ...prev, renames: nextRen };
               });
               completedOps += 1;
+              setMediaSaveDialog((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      completed: completedOps,
+                      items: prev.items.map((it) =>
+                        it.id === `ren_${renameId}` ? { ...it, status: 'done' } : it,
+                      ),
+                    }
+                  : prev,
+              );
               setUploadProgress((completedOps / totalOps) * 100);
             }
 
@@ -400,7 +438,21 @@ export function BrandManagement({
             let nextSortOrder =
               editingBrandMedia.reduce((max, item) => Math.max(max, item.sortOrder), 0) + 1;
             for (const add of additions) {
-              setUploadStatusText(`Uploading "${add.title}"...`);
+              setUploadStatusText(
+                add.needsTranscode ? `Converting "${add.title}"...` : `Uploading "${add.title}"...`,
+              );
+              setMediaSaveDialog((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      items: prev.items.map((it) =>
+                        it.id === add.tempId
+                          ? { ...it, status: add.needsTranscode ? 'converting' : 'uploading' }
+                          : it,
+                      ),
+                    }
+                  : prev,
+              );
               const mediaRef = doc(collection(db, 'brandMedia'));
               const uploaded = await uploadBrandMediaBlob({
                 brandId: targetBrandId,
@@ -408,6 +460,8 @@ export function BrandManagement({
                 type: add.type,
                 file: add.file,
                 verifiedMime: add.verifiedMime,
+                needsTranscode: add.needsTranscode,
+                onStageChange: (stage) => setUploadStatusText(stage),
                 onProgress: (p) =>
                   setUploadProgress(((completedOps + p / 100) / totalOps) * 100),
               });
@@ -437,6 +491,17 @@ export function BrandManagement({
                 additions: prev.additions.filter((a) => a.tempId !== add.tempId),
               }));
               completedOps += 1;
+              setMediaSaveDialog((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      completed: completedOps,
+                      items: prev.items.map((it) =>
+                        it.id === add.tempId ? { ...it, status: 'done' } : it,
+                      ),
+                    }
+                  : prev,
+              );
               setUploadProgress((completedOps / totalOps) * 100);
             }
 
@@ -453,6 +518,17 @@ export function BrandManagement({
                 removedIds: prev.removedIds.filter((id) => id !== removeId),
               }));
               completedOps += 1;
+              setMediaSaveDialog((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      completed: completedOps,
+                      items: prev.items.map((it) =>
+                        it.id === removeId ? { ...it, status: 'done' } : it,
+                      ),
+                    }
+                  : prev,
+              );
               setUploadProgress((completedOps / totalOps) * 100);
             }
           }

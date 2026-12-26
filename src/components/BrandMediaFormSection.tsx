@@ -1,5 +1,7 @@
 import {
   Check,
+  ChevronDown,
+  ChevronRight,
   Film,
   Image as ImageIcon,
   Info,
@@ -11,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { useConfirm } from '../context/ConfirmationContext';
 import {
   BRAND_MEDIA_MAX_IMAGE_BYTES,
   BRAND_MEDIA_MAX_VIDEO_BYTES,
@@ -27,6 +30,7 @@ export interface StagedMediaAddition {
   type: BrandMediaType;
   file: File;
   verifiedMime: string;
+  needsTranscode?: boolean;
   contentHash?: string | null;
   title: string;
   previewUrl: string;
@@ -36,6 +40,7 @@ export interface StagedMediaReplacement {
   mediaId: string;
   file: File;
   verifiedMime: string;
+  needsTranscode?: boolean;
   title: string;
   previewUrl: string;
 }
@@ -90,11 +95,14 @@ export function BrandMediaFormSection({
   uploadStatusText,
   disabled = false,
 }: BrandMediaFormSectionProps) {
+  const { confirm } = useConfirm();
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [replacingMediaId, setReplacingMediaId] = useState<string | null>(null);
   const [editingTitleKey, setEditingTitleKey] = useState<string | null>(null);
   const [editingTitleValue, setEditingTitleValue] = useState('');
+  const [imagesOpen, setImagesOpen] = useState(true);
+  const [videosOpen, setVideosOpen] = useState(true);
 
   const imageAddInputRef = useRef<HTMLInputElement | null>(null);
   const videoAddInputRef = useRef<HTMLInputElement | null>(null);
@@ -152,6 +160,7 @@ export function BrandMediaFormSection({
         type,
         file: materializedFile,
         verifiedMime: check.verifiedMime,
+        needsTranscode: check.needsTranscode,
         contentHash,
         title: deriveMediaTitleFromFilename(
           file.name,
@@ -221,6 +230,7 @@ export function BrandMediaFormSection({
             mediaId,
             file,
             verifiedMime: check.verifiedMime,
+            needsTranscode: check.needsTranscode,
             title: deriveMediaTitleFromFilename(file.name, target.title),
             previewUrl,
           },
@@ -230,7 +240,15 @@ export function BrandMediaFormSection({
     setSuccessMsg(`Replacement staged for "${target.title}". Click Save to apply.`);
   };
 
-  const handleRemoveExisting = (mediaId: string) => {
+  const handleRemoveExisting = async (mediaId: string) => {
+    const target = existingItems.find((i) => i.id === mediaId);
+    const ok = await confirm({
+      title: 'Remove Media',
+      message: `Remove "${target?.title || 'this item'}" when you save changes?`,
+      confirmLabel: 'Remove',
+      variant: 'danger',
+    });
+    if (!ok) return;
     onChangeDraft((prev) => {
       const nextReplacements = { ...prev.replacements };
       if (nextReplacements[mediaId]) {
@@ -368,12 +386,16 @@ export function BrandMediaFormSection({
                 </div>
                 <div className="text-[10px] text-[var(--lc-text-subtle)] truncate">
                   {replacement
-                    ? `Replacement staged · ${formatMediaBytes(replacement.file.size)}`
+                    ? `Replacement staged · ${formatMediaBytes(replacement.file.size)}${
+                        replacement.needsTranscode ? ' · Auto-convert to MP4' : ''
+                      }`
                     : draft.renames[item.id]
                       ? `Rename staged · ${formatMediaBytes(item.sizeBytes)}`
                       : `${formatMediaBytes(item.sizeBytes)}${
-                          item.storageProvider === 'local-test' ? ' · Local test' : ''
-                        }`}
+                          isVideo && typeof item.durationSeconds === 'number' && item.durationSeconds > 0
+                            ? ` · ${Math.round(item.durationSeconds)}s`
+                            : ''
+                        }${item.storageProvider === 'local-test' ? ' · Local test' : ''}`}
                 </div>
               </>
             )}
@@ -481,7 +503,8 @@ export function BrandMediaFormSection({
                   {add.title}
                 </div>
                 <div className="text-[10px] text-[var(--lc-accent-text)] truncate">
-                  Pending upload · {formatMediaBytes(add.file.size)}
+                  {add.needsTranscode ? 'Will auto-convert to MP4 · ' : 'Pending upload · '}
+                  {formatMediaBytes(add.file.size)}
                 </div>
               </>
             )}
@@ -597,12 +620,17 @@ export function BrandMediaFormSection({
         }}
       />
 
-      {/* Images Subsection */}
+      {/* Images Subsection (collapsible, tablet-friendly) */}
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-[var(--lc-text-muted)]">
+          <button
+            type="button"
+            onClick={() => setImagesOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]"
+          >
+            {imagesOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
             Images ({existingImages.length + addedImages.length})
-          </span>
+          </button>
           <button
             type="button"
             disabled={disabled}
@@ -613,7 +641,7 @@ export function BrandMediaFormSection({
             Add Images
           </button>
         </div>
-        {(existingImages.length > 0 || addedImages.length > 0) && (
+        {imagesOpen && (existingImages.length > 0 || addedImages.length > 0) && (
           <div className="space-y-1.5">
             {existingImages.map(renderMediaRow)}
             {addedImages.map(renderAdditionRow)}
@@ -621,12 +649,17 @@ export function BrandMediaFormSection({
         )}
       </div>
 
-      {/* Videos Subsection */}
+      {/* Videos Subsection (collapsible, tablet-friendly) */}
       <div className="space-y-2">
         <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-semibold text-[var(--lc-text-muted)]">
+          <button
+            type="button"
+            onClick={() => setVideosOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--lc-text-muted)] hover:text-[var(--lc-text)]"
+          >
+            {videosOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
             Videos ({existingVideos.length + addedVideos.length})
-          </span>
+          </button>
           <button
             type="button"
             disabled={disabled}
@@ -637,7 +670,7 @@ export function BrandMediaFormSection({
             Add Videos
           </button>
         </div>
-        {(existingVideos.length > 0 || addedVideos.length > 0) && (
+        {videosOpen && (existingVideos.length > 0 || addedVideos.length > 0) && (
           <div className="space-y-1.5">
             {existingVideos.map(renderMediaRow)}
             {addedVideos.map(renderAdditionRow)}

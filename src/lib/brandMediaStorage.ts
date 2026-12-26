@@ -1,4 +1,8 @@
 import { auth } from './firebase';
+import {
+  isNativeVideoTranscoderAvailable,
+  transcodeVideoOnAndroid,
+} from './videoTranscoder';
 import type {
   BrandMediaItem,
   BrandMediaStorageProvider,
@@ -153,7 +157,10 @@ export async function computeFileSha256Hex(file: Blob): Promise<string | null> {
 export async function validateMediaFile(
   file: File,
   expectedType: BrandMediaType,
-): Promise<{ valid: true; verifiedMime: string } | { valid: false; error: string }> {
+): Promise<
+  | { valid: true; verifiedMime: string; needsTranscode?: boolean }
+  | { valid: false; error: string }
+> {
   if (!file || file.size <= 0) {
     return { valid: false, error: 'Selected file is empty.' };
   }
@@ -181,20 +188,28 @@ export async function validateMediaFile(
   if (!detected || !(BRAND_MEDIA_ALLOWED_VIDEO_MIMES as readonly string[]).includes(detected)) {
     return {
       valid: false,
-      error: `We couldn't use "${file.name}". Please choose an MP4 video with sound so it plays on all Android phones.`,
+      error: `We couldn't use "${file.name}". Please choose an MP4, MOV, or WebM video with sound.`,
     };
   }
+
+  const canAutoTranscode = isNativeVideoTranscoderAvailable();
   if (detected !== 'video/mp4') {
+    if (canAutoTranscode) {
+      return { valid: true, verifiedMime: detected, needsTranscode: true };
+    }
     return {
       valid: false,
-      error: `"${file.name}" isn't in MP4 format. Please save or convert it to MP4 (H.264 video with sound) and try again.`,
+      error: `"${file.name}" isn't in MP4 format. Please upload from the Android app for automatic conversion, or convert it to MP4 (H.264 video with sound).`,
     };
   }
   const codecCheck = await inspectMp4Codecs(file);
   if (!codecCheck.ok) {
+    if (canAutoTranscode) {
+      return { valid: true, verifiedMime: detected, needsTranscode: true };
+    }
     return { valid: false, error: codecCheck.error };
   }
-  return { valid: true, verifiedMime: detected };
+  return { valid: true, verifiedMime: detected, needsTranscode: false };
 }
 
 /**
@@ -544,10 +559,13 @@ export async function uploadBrandMediaBlob(params: {
   type: BrandMediaType;
   file: File;
   verifiedMime: string;
+  needsTranscode?: boolean;
   onProgress?: (percent: number) => void;
+  onStageChange?: (stage: string) => void;
 }): Promise<UploadBrandMediaResult> {
-  const { brandId, mediaId, type, file, verifiedMime, onProgress } = params;
-  onProgress?.(10);
+  const { brandId, mediaId, type, file, verifiedMime, needsTranscode, onProgress, onStageChange } =
+    params;
+  onProgress?.(5);
 
   let uploadBlob: Blob = file;
   let finalMime = verifiedMime;
@@ -556,6 +574,7 @@ export async function uploadBrandMediaBlob(params: {
   let durationSeconds: number | undefined;
 
   if (type === 'image') {
+    onStageChange?.(`Optimizing "${file.name}"...`);
     const optimized = await optimizeBrandImageFile(file, verifiedMime);
     uploadBlob = optimized.blob;
     finalMime = optimized.mimeType;
@@ -563,13 +582,24 @@ export async function uploadBrandMediaBlob(params: {
     height = optimized.height > 0 ? optimized.height : undefined;
     onProgress?.(40);
   } else {
+    if (needsTranscode && isNativeVideoTranscoderAvailable()) {
+      onStageChange?.(`Converting "${file.name}" to MP4 (H.264)...`);
+      const transcoded = await transcodeVideoOnAndroid(file, (pct) => {
+        onProgress?.(Math.min(60, Math.round(pct * 0.6)));
+      });
+      uploadBlob = transcoded.blob;
+      finalMime = transcoded.mimeType;
+    }
+    onStageChange?.(`Reading video metadata...`);
     // Never strip audio or re-encode video in browser JS (preserves original audio track & keeps APK tiny).
-    const meta = await readVideoDimensions(file);
+    const meta = await readVideoDimensions(uploadBlob);
     width = meta.width;
     height = meta.height;
     durationSeconds = meta.durationSeconds;
-    onProgress?.(35);
+    onProgress?.(65);
   }
+
+  onStageChange?.(`Uploading "${file.name}"...`);
 
   const ext = mimeToExt(finalMime);
   const safeBrand = sanitizePathSegment(brandId);
@@ -649,6 +679,7 @@ interface CachedImageEntry {
 const imageMemoryCache = new Map<string, CachedImageEntry>();
 const inFlightImageRequests = new Map<string, Promise<ResolvedMediaSource>>();
 let imageMemoryCacheBytes = 0;
+let imageCacheEpoch = 0;
 
 function buildImageCacheKey(uid: string, item: BrandMediaItem): string {
   return `${uid}|${item.id}|${item.storagePath}`;
@@ -699,6 +730,7 @@ export function invalidateBrandMediaCache(mediaId?: string): void {
 }
 
 export function clearAllBrandMediaCache(): void {
+  imageCacheEpoch += 1;
   for (const entry of imageMemoryCache.values()) {
     try {
       URL.revokeObjectURL(entry.objectUrl);
@@ -756,6 +788,7 @@ export async function resolveBrandMediaSource(item: BrandMediaItem): Promise<Res
       if (pending) return pending;
     }
 
+    const startEpoch = imageCacheEpoch;
     const fetchPromise = (async (): Promise<ResolvedMediaSource> => {
       const idToken = await currentUser.getIdToken();
       const res = await fetch(
@@ -779,21 +812,31 @@ export async function resolveBrandMediaSource(item: BrandMediaItem): Promise<Res
         }
         const blob = await imgRes.blob();
         if (blob.size > 0 && blob.size <= IMAGE_CACHE_MAX_BYTES) {
-          evictIfNeeded(blob.size);
           const objectUrl = URL.createObjectURL(blob);
-          imageMemoryCache.set(cacheKey, {
-            key: cacheKey,
-            mediaId: item.id,
-            objectUrl,
-            sizeBytes: blob.size,
-            lastAccess: Date.now(),
-          });
-          imageMemoryCacheBytes += blob.size;
+          // Only populate cache if user did NOT log out / switch accounts mid-flight
+          if (imageCacheEpoch === startEpoch) {
+            evictIfNeeded(blob.size);
+            imageMemoryCache.set(cacheKey, {
+              key: cacheKey,
+              mediaId: item.id,
+              objectUrl,
+              sizeBytes: blob.size,
+              lastAccess: Date.now(),
+            });
+            imageMemoryCacheBytes += blob.size;
+            return {
+              url: objectUrl,
+              expiresAtMs: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined,
+              fromCache: false,
+              revoke: () => {},
+            };
+          }
+          // Account changed mid-flight: return non-cached URL and let caller revoke immediately
           return {
             url: objectUrl,
             expiresAtMs: typeof data.expiresAtMs === 'number' ? data.expiresAtMs : undefined,
             fromCache: false,
-            revoke: () => {},
+            revoke: () => URL.revokeObjectURL(objectUrl),
           };
         }
       }
