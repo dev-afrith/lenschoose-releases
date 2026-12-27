@@ -67,6 +67,7 @@ jobs:
 
           CURSOR=0
           PREV_TOTAL=-1
+          COMPLETED="false"
           for BATCH in $(seq 1 30); do
             RESP=$(curl -fsSL -X POST "${WORKER_URL}/release-notify" \
               -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
@@ -81,7 +82,12 @@ jobs:
             PREV_TOTAL="$TOTAL"
             HAS_MORE=$(echo "$RESP" | jq -r '.hasMore // false')
             if [ "$HAS_MORE" != "true" ]; then
+              COMPLETED="true"
               break
             fi
             CURSOR=$(echo "$RESP" | jq -r '.nextCursor // 0')
           done
+          if [ "$COMPLETED" != "true" ]; then
+            echo "::error::Maximum batch count (30) reached before completing all eligible devices."
+            exit 1
+          fi
