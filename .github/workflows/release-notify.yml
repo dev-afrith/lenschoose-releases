@@ -66,12 +66,19 @@ jobs:
           fi
 
           CURSOR=0
+          PREV_TOTAL=-1
           for BATCH in $(seq 1 30); do
             RESP=$(curl -fsSL -X POST "${WORKER_URL}/release-notify" \
               -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
               -H "Content-Type: application/json" \
               -d "{\"versionName\":\"${VERSION_NAME}\",\"versionCode\":${VERSION_CODE},\"sha256\":\"${SHA256}\",\"releaseUrl\":\"${APK_URL}\",\"cursor\":${CURSOR}}")
             echo "Batch ${BATCH}: ${RESP}"
+            TOTAL=$(echo "$RESP" | jq -r '(.totalSentCount // 0) + (.totalInvalidCount // 0)')
+            if [ "$TOTAL" -le "$PREV_TOTAL" ]; then
+              echo "::error::Batch did not advance durable ledger progress (total=${TOTAL}, prev=${PREV_TOTAL}); aborting to prevent duplicate sends."
+              exit 1
+            fi
+            PREV_TOTAL="$TOTAL"
             HAS_MORE=$(echo "$RESP" | jq -r '.hasMore // false')
             if [ "$HAS_MORE" != "true" ]; then
               break

@@ -1549,6 +1549,11 @@ export default {
         firestoreGetDoc(env, accessToken, `releaseDeliveries/${ledgerId}`),
       ]);
 
+      // Anti-loop safety: a continuation batch (cursor > 0) must see an existing ledger
+      if (cursor > 0 && !ledgerSnap.exists) {
+        return jsonResponse({ error: 'Continuation rejected: release ledger missing' }, 409);
+      }
+
       const readKeyArray = (fieldName: string): Set<string> => {
         const values =
           (ledgerSnap.fields?.[fieldName] as { arrayValue?: { values?: Array<{ stringValue?: string }> } } | undefined)
@@ -1645,34 +1650,36 @@ export default {
       }
 
       const nowIso = new Date().toISOString();
-      const ledgerWrites: unknown[] = [
-        {
-          update: {
-            name: firestoreDocumentName(env, `releaseDeliveries/${ledgerId}`),
-            fields: {
-              versionName: { stringValue: relBody.versionName },
-              versionCode: { integerValue: String(relBody.versionCode) },
-              status: { stringValue: plan.hasMore ? 'in_progress' : 'completed' },
-              sentKeys: { arrayValue: { values: [...sentKeys].map((k) => ({ stringValue: k })) } },
-              invalidKeys: { arrayValue: { values: [...invalidKeys].map((k) => ({ stringValue: k })) } },
-              totalSentCount: { integerValue: String(sentKeys.size) },
-              totalInvalidCount: { integerValue: String(invalidKeys.size) },
-              skippedUserCount: { integerValue: String(skippedUserCount) },
-              skippedVersionCount: { integerValue: String(skippedVersionCount) },
-              updatedAt: { timestampValue: nowIso },
+      // 1. Persist durable ledger FIRST — never couple with best-effort token deletes,
+      // and FAIL LOUDLY (HTTP 500) so the workflow stops immediately instead of looping.
+      try {
+        await firestoreCommit(env, accessToken, [
+          {
+            update: {
+              name: firestoreDocumentName(env, `releaseDeliveries/${ledgerId}`),
+              fields: {
+                versionName: { stringValue: relBody.versionName },
+                versionCode: { integerValue: String(relBody.versionCode) },
+                status: { stringValue: plan.hasMore ? 'in_progress' : 'completed' },
+                sentKeys: { arrayValue: { values: [...sentKeys].map((k) => ({ stringValue: k })) } },
+                invalidKeys: { arrayValue: { values: [...invalidKeys].map((k) => ({ stringValue: k })) } },
+                totalSentCount: { integerValue: String(sentKeys.size) },
+                totalInvalidCount: { integerValue: String(invalidKeys.size) },
+                skippedUserCount: { integerValue: String(skippedUserCount) },
+                skippedVersionCount: { integerValue: String(skippedVersionCount) },
+                updatedAt: { timestampValue: nowIso },
+              },
             },
           },
-        },
-        ...invalidDeletes.map((t) => ({
-          delete: firestoreDocumentName(env, `users/${t.uid}/fcmTokens/${t.tokenId}`),
-        })),
-      ];
-      await firestoreCommit(env, accessToken, ledgerWrites).catch((err) => {
-        console.error('Failed to persist release ledger / delete invalid tokens', {
-          ledgerId,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
+        ]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error('Failed to persist release ledger', { ledgerId, error: msg });
+        return jsonResponse({ ok: false, error: `Failed to persist release ledger: ${msg}` }, 500);
+      }
+
+      // 2. Best-effort batched deletion of conclusively invalid FCM tokens
+      await firestoreBatchDeleteInvalidTokens(env, accessToken, invalidDeletes);
 
       return jsonResponse({
         ok: true,
