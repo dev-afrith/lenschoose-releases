@@ -933,7 +933,27 @@ async function sendFcmMessage(
     },
   );
   if (fcmRes.ok) return 'sent';
-  if (fcmRes.status === 404 || fcmRes.status === 400) return 'invalid';
+  const errBody = await fcmRes.text().catch(() => '');
+  let errorCode = '';
+  try {
+    const parsed = JSON.parse(errBody) as {
+      error?: { status?: string; details?: Array<{ errorCode?: string }> };
+    };
+    errorCode =
+      parsed.error?.details?.find((d) => d.errorCode)?.errorCode ||
+      parsed.error?.status ||
+      '';
+  } catch {
+    errorCode = '';
+  }
+  console.warn('FCM send failed', { status: fcmRes.status, errorCode: errorCode || 'UNKNOWN' });
+  if (
+    fcmRes.status === 404 ||
+    errorCode === 'UNREGISTERED' ||
+    (fcmRes.status === 400 && errorCode === 'INVALID_ARGUMENT')
+  ) {
+    return 'invalid';
+  }
   return 'error';
 }
 
@@ -1071,8 +1091,13 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
           return true;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          // Precondition failed (409 / ALREADY_EXISTS) means another run already claimed this occasion
-          if (msg.includes('ALREADY_EXISTS') || msg.includes('409') || msg.includes('already exists')) {
+          // Precondition failed (409 / ALREADY_EXISTS / conditional write conflict) means another run already claimed this occasion
+          if (
+            msg.includes('conditional write conflict') ||
+            msg.includes('ALREADY_EXISTS') ||
+            msg.includes('409') ||
+            msg.includes('already exists')
+          ) {
             return false;
           }
           throw err;
@@ -1168,7 +1193,13 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
         if (raw === 'invalid' && uid && tokenId && !tokenId.startsWith('tok_')) {
           await firestoreCommit(env, tok, [
             { delete: firestoreDocumentName(env, `users/${uid}/fcmTokens/${tokenId}`) },
-          ]).catch(() => {});
+          ]).catch((err) => {
+            console.error('Failed to delete invalid FCM token', {
+              uid,
+              tokenPrefix: tokenId.slice(0, 8),
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
         }
         const mapped: FcmDeliveryOutcome =
           raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';
@@ -1482,7 +1513,13 @@ export default {
             if (outcome === 'invalid' && tokenId) {
               await firestoreCommit(env, accessToken, [
                 { delete: firestoreDocumentName(env, `users/${u.id}/fcmTokens/${tokenId}`) },
-              ]).catch(() => {});
+              ]).catch((err) => {
+                console.error('Failed to delete invalid FCM token', {
+                  uid: u.id,
+                  tokenPrefix: tokenId.slice(0, 8),
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              });
             }
             failedCount++;
           }
@@ -1723,7 +1760,12 @@ export default {
               return true;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              if (msg.includes('ALREADY_EXISTS') || msg.includes('409') || msg.includes('already exists')) {
+              if (
+                msg.includes('conditional write conflict') ||
+                msg.includes('ALREADY_EXISTS') ||
+                msg.includes('409') ||
+                msg.includes('already exists')
+              ) {
                 return false;
               }
               throw err;
@@ -1809,7 +1851,13 @@ export default {
             if (raw === 'invalid' && uid && tokenId && !tokenId.startsWith('tok_')) {
               await firestoreCommit(env, tok, [
                 { delete: firestoreDocumentName(env, `users/${uid}/fcmTokens/${tokenId}`) },
-              ]).catch(() => {});
+              ]).catch((err) => {
+                console.error('Failed to delete invalid FCM token', {
+                  uid,
+                  tokenPrefix: tokenId.slice(0, 8),
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              });
             }
             const mapped: FcmDeliveryOutcome =
               raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';
