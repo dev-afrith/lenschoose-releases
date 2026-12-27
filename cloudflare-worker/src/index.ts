@@ -6,7 +6,10 @@ import {
 import {
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
+  OCCASION_FCM_TTL_SECONDS,
   runOccasionNotificationSweep,
+  validateOccasionSimulationRequest,
+  type OccasionSimulationInput,
 } from './occasion-scheduler';
 
 const KRISHNA_LOGO_URL = 'https://lenschoose-notifications.afrith15.workers.dev/krishna-logo.png';
@@ -35,6 +38,7 @@ export interface Env {
   RELEASE_NOTIFY_ALLOWED_UIDS?: string;
   RELEASE_NOTIFY_ALLOWED_TOKEN_IDS?: string;
   REGISTRATION_RECOVERY_START_AT?: string;
+  ALLOW_LIVE_OCCASION_SIMULATION?: string;
 }
 
 interface ExecutionContextLike {
@@ -1084,7 +1088,7 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
                 title: { stringValue: occasion.title.slice(0, 120) },
                 message: { stringValue: occasion.message.slice(0, 2000) },
                 senderUid: { stringValue: 'system_occasions' },
-                senderName: { stringValue: 'LensChoose' },
+                senderName: { stringValue: 'Krishna Eye Care · LensChoose' },
                 senderEmail: { stringValue: 'system@lenschoose.app' },
                 targetType: { stringValue: 'all' },
                 recipientUids: {
@@ -1601,6 +1605,204 @@ export default {
         uniqueTokenCount: seenTokens.size,
         sentCount,
         failedCount,
+      });
+    }
+
+    // --- Route: /occasion-simulate (Authorized isolated occasion simulation) ---
+    if (pathname === '/occasion-simulate') {
+      if (request.method !== 'POST') {
+        return jsonResponse({ error: 'Method not allowed' }, 405);
+      }
+      if (!env.RELEASE_TRIGGER_SECRET) {
+        return jsonResponse({ error: 'Occasion simulation secret is not configured' }, 503);
+      }
+      const authHeader = request.headers.get('Authorization') || '';
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!provided || !timingSafeEqualStr(provided, env.RELEASE_TRIGGER_SECRET)) {
+        return jsonResponse({ error: 'Unauthorized occasion simulation trigger' }, 401);
+      }
+
+      let simBody: OccasionSimulationInput;
+      try {
+        simBody = (await request.json()) as OccasionSimulationInput;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+
+      const validation = validateOccasionSimulationRequest(
+        simBody,
+        env.ALLOW_LIVE_OCCASION_SIMULATION === 'true',
+      );
+      if (!validation.ok) {
+        return jsonResponse({ error: validation.error }, validation.status);
+      }
+
+      const dedupKey = `occ_sim_${validation.scheduledTimeMs}_${validation.dryRun ? 'dry' : validation.recipientUid}_${validation.simulationKey}`;
+      const rateErr = await checkRateLimitAndDedup('occasion_sim', dedupKey);
+      if (rateErr) {
+        return jsonResponse({ error: rateErr }, 429);
+      }
+
+      let cachedAccessToken: string | null = null;
+      const ensureToken = async (): Promise<string> => {
+        if (!cachedAccessToken) {
+          cachedAccessToken = await getGoogleAccessToken(env);
+        }
+        return cachedAccessToken;
+      };
+
+      const simIdFor = (baseId: string) =>
+        `sim_${baseId}_${validation.recipientUid}_${validation.simulationKey}`.slice(0, 128);
+
+      const sweepResult = await runOccasionNotificationSweep({
+        scheduledTimeMs: validation.scheduledTimeMs,
+        dryRun: validation.dryRun,
+        deps: {
+          listAdminUids: async () => {
+            const tok = await ensureToken();
+            const docs = await firestoreListCollectionIds(env, tok, 'admins');
+            return docs.map((d) => d.id).filter((id) => id === validation.recipientUid);
+          },
+          listUsers: async () => {
+            const tok = await ensureToken();
+            const all = await firestoreListUsersForOccasions(env, tok);
+            return all.filter((u) => u.uid === validation.recipientUid);
+          },
+          hasTombstone: async (uid) => {
+            const tok = await ensureToken();
+            const snap = await firestoreGetDoc(
+              env,
+              tok,
+              `staffRegistrationTombstones/${encodeURIComponent(uid)}`,
+            );
+            return snap.exists;
+          },
+          listUserFcmTokens: async (uid) => {
+            const tok = await ensureToken();
+            const list = await firestoreListFcmTokens(env, tok, uid);
+            return list.map((t, idx) => ({
+              tokenId: `tok_${idx}`,
+              token: t.token,
+              appVersionCode: t.appVersionCode,
+            }));
+          },
+          claimDeliveryLedger: async (occasion, nowIso) => {
+            const tok = await ensureToken();
+            const simId = simIdFor(occasion.notificationId);
+            try {
+              await firestoreCommit(env, tok, [
+                {
+                  update: {
+                    name: firestoreDocumentName(env, `simOccasionDeliveries/${simId}`),
+                    fields: {
+                      notificationId: { stringValue: simId },
+                      occasionId: { stringValue: occasion.id },
+                      date: { stringValue: occasion.date },
+                      recipientUid: { stringValue: validation.recipientUid },
+                      status: { stringValue: 'claimed' },
+                      claimedAt: { timestampValue: nowIso },
+                    },
+                  },
+                  currentDocument: { exists: false },
+                },
+              ]);
+              return true;
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              if (msg.includes('ALREADY_EXISTS') || msg.includes('409') || msg.includes('already exists')) {
+                return false;
+              }
+              throw err;
+            }
+          },
+          saveNotificationRecord: async (occasion, recipients, nowIso) => {
+            const tok = await ensureToken();
+            const simId = simIdFor(occasion.notificationId);
+            const target = recipients[0];
+            if (!target) return;
+            await firestoreCommit(env, tok, [
+              {
+                update: {
+                  name: firestoreDocumentName(env, `notifications/${simId}`),
+                  fields: {
+                    title: { stringValue: occasion.title.slice(0, 120) },
+                    message: { stringValue: occasion.message.slice(0, 2000) },
+                    senderUid: { stringValue: 'system_occasions_sim' },
+                    senderName: { stringValue: 'Krishna Eye Care · LensChoose' },
+                    senderEmail: { stringValue: 'system@lenschoose.app' },
+                    targetType: { stringValue: 'selected' },
+                    recipientUids: { arrayValue: { values: [{ stringValue: target.uid }] } },
+                    recipientCount: { integerValue: '1' },
+                    type: { stringValue: 'notification' },
+                    createdAt: { timestampValue: nowIso },
+                  },
+                },
+                currentDocument: { exists: false },
+              },
+              {
+                update: {
+                  name: firestoreDocumentName(env, `notifications/${simId}/recipients/${target.uid}`),
+                  fields: {
+                    uid: { stringValue: target.uid },
+                    displayName: { stringValue: (target.displayName || 'Staff').slice(0, 120) },
+                    email: { stringValue: (target.email || '').slice(0, 200) },
+                    ...(target.photoURL ? { photoURL: { stringValue: target.photoURL.slice(0, 2000) } } : {}),
+                    read: { booleanValue: false },
+                    readAt: { nullValue: null },
+                    createdAt: { timestampValue: nowIso },
+                  },
+                },
+                currentDocument: { exists: false },
+              },
+            ]);
+          },
+          finalizeDeliveryLedger: async (notificationId, stats, nowIso) => {
+            const tok = await ensureToken();
+            const simId = simIdFor(notificationId);
+            await firestoreCommit(env, tok, [
+              {
+                update: {
+                  name: firestoreDocumentName(env, `simOccasionDeliveries/${simId}`),
+                  fields: {
+                    notificationId: { stringValue: simId },
+                    occasionId: { stringValue: stats.occasionId },
+                    date: { stringValue: stats.date },
+                    recipientUid: { stringValue: validation.recipientUid },
+                    status: { stringValue: 'completed' },
+                    sentCount: { integerValue: String(stats.sentCount) },
+                    invalidTokenCount: { integerValue: String(stats.invalidTokenCount) },
+                    transientFailureCount: { integerValue: String(stats.transientFailureCount) },
+                    ambiguousCount: { integerValue: String(stats.ambiguousCount) },
+                    completedAt: { timestampValue: nowIso },
+                  },
+                },
+              },
+            ]);
+          },
+          sendFcm: async ({ token, title, body, notificationId, appVersionCode, ttlSeconds }) => {
+            const tok = await ensureToken();
+            const simId = simIdFor(notificationId);
+            const raw = await sendFcmMessage(
+              env,
+              tok,
+              token,
+              title,
+              body,
+              { notificationId: simId, type: 'notification' },
+              appVersionCode,
+              ttlSeconds ?? OCCASION_FCM_TTL_SECONDS,
+            );
+            const mapped: FcmDeliveryOutcome =
+              raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';
+            return mapped;
+          },
+        },
+      });
+
+      return jsonResponse({
+        ok: true,
+        simulated: true,
+        ...sweepResult,
       });
     }
 

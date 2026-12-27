@@ -1,0 +1,66 @@
+name: Occasion Notification Simulation
+
+on:
+  workflow_dispatch:
+    inputs:
+      scheduled_time_iso:
+        description: ISO timestamp to simulate (e.g. 2027-01-01T02:30:00.000Z for 08:00 AM IST)
+        required: true
+        type: string
+      recipient_uid:
+        description: Single authorized Firebase UID
+        required: false
+        default: "5aw0an8BsuNsqcxVqAizXqoViuG2"
+        type: string
+      dry_run:
+        description: Keep true for dry-run; false for isolated live delivery
+        required: false
+        default: "true"
+        type: string
+      simulation_key:
+        description: Optional idempotency key for isolated simulation ledger
+        required: false
+        default: "default"
+        type: string
+
+jobs:
+  simulate-occasion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call /occasion-simulate
+        env:
+          FCM_WORKER_URL: ${{ secrets.FCM_WORKER_URL }}
+          RELEASE_TRIGGER_SECRET: ${{ secrets.RELEASE_TRIGGER_SECRET }}
+          INPUT_TIME: ${{ inputs.scheduled_time_iso }}
+          INPUT_UID: ${{ inputs.recipient_uid }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_KEY: ${{ inputs.simulation_key }}
+        run: |
+          set -euo pipefail
+
+          PAYLOAD=$(node -e '
+            const body = {
+              scheduledTimeIso: (process.env.INPUT_TIME || "").trim(),
+              recipientUid: (process.env.INPUT_UID || "").trim(),
+              dryRun: process.env.INPUT_DRY_RUN !== "false",
+              simulationKey: (process.env.INPUT_KEY || "default").trim()
+            };
+            process.stdout.write(JSON.stringify(body));
+          ')
+
+          RESPONSE_FILE=$(mktemp)
+          HTTP_CODE=$(curl -sS -o "${RESPONSE_FILE}" -w "%{http_code}" \
+            -X POST "${FCM_WORKER_URL%/}/occasion-simulate" \
+            -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}")
+
+          echo "HTTP_STATUS=${HTTP_CODE}"
+          cat "${RESPONSE_FILE}"
+          echo ""
+
+          if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+            echo "::error::Occasion simulation returned HTTP ${HTTP_CODE}"
+            exit 1
+          fi

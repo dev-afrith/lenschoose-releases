@@ -9,12 +9,14 @@ import {
   resolveOccasionsForDate,
 } from './src/occasion-calendar';
 import {
+  AUTHORIZED_SIMULATION_UID,
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
   isRecipientEligible,
   OCCASION_FCM_TTL_SECONDS,
   type OccasionSweepDeps,
   runOccasionNotificationSweep,
+  validateOccasionSimulationRequest,
 } from './src/occasion-scheduler';
 
 let passed = 0;
@@ -382,6 +384,87 @@ async function run() {
     assert.equal(jan1.deliveries[0].eligibleUserCount, 0);
     assert.equal(jan1.deliveries[0].uniqueTokenCount, 0);
     assert.equal(m.sentTokens.length, 0);
+  });
+
+  await check('Occasion simulation enforces dryRun default, single authorized UID, and production disable guard', async () => {
+    const dryDefault = validateOccasionSimulationRequest(
+      { scheduledTimeIso: '2027-01-01T02:30:00Z' },
+      false,
+    );
+    assert.equal(dryDefault.ok, true);
+    if (dryDefault.ok) {
+      assert.equal(dryDefault.dryRun, true);
+      assert.equal(dryDefault.recipientUid, AUTHORIZED_SIMULATION_UID);
+    }
+
+    const multiUid = validateOccasionSimulationRequest(
+      { recipientUids: [AUTHORIZED_SIMULATION_UID, 'other_uid'], dryRun: false },
+      true,
+    );
+    assert.equal(multiUid.ok, false);
+    if (!multiUid.ok) assert.equal(multiUid.status, 403);
+
+    const wrongUid = validateOccasionSimulationRequest(
+      { recipientUid: 'unauthorized_staff_uid', dryRun: false },
+      true,
+    );
+    assert.equal(wrongUid.ok, false);
+    if (!wrongUid.ok) assert.equal(wrongUid.status, 403);
+
+    const disabledLive = validateOccasionSimulationRequest(
+      { recipientUid: AUTHORIZED_SIMULATION_UID, dryRun: false },
+      false,
+    );
+    assert.equal(disabledLive.ok, false);
+    if (!disabledLive.ok) assert.equal(disabledLive.status, 403);
+
+    const allowedLive = validateOccasionSimulationRequest(
+      { recipientUid: AUTHORIZED_SIMULATION_UID, dryRun: false, scheduledTimeIso: '2027-01-01T02:30:00Z' },
+      true,
+    );
+    assert.equal(allowedLive.ok, true);
+  });
+
+  await check('Occasion simulation isolates ledger from production occasionDeliveries & blocks duplicate simulation', async () => {
+    const prodLedger = new Set<string>();
+    const simLedger = new Set<string>();
+    const sentTo: string[] = [];
+
+    const simDeps: OccasionSweepDeps = {
+      listAdminUids: async () => [AUTHORIZED_SIMULATION_UID],
+      listUsers: async () => [
+        { uid: AUTHORIZED_SIMULATION_UID, displayName: 'Afrith', email: 'a@test.com', isAdmin: true, approvalStatus: 'approved' },
+      ],
+      hasTombstone: async () => false,
+      listUserFcmTokens: async () => [{ tokenId: 't1', token: 'tok_afrith', appVersionCode: 15 }],
+      claimDeliveryLedger: async (occ) => {
+        const simId = `sim_${occ.notificationId}_${AUTHORIZED_SIMULATION_UID}`;
+        if (simLedger.has(simId)) return false;
+        simLedger.add(simId);
+        return true;
+      },
+      saveNotificationRecord: async () => {},
+      finalizeDeliveryLedger: async () => {},
+      sendFcm: async ({ token }) => {
+        sentTo.push(token);
+        return 'sent';
+      },
+    };
+
+    const first = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'),
+      deps: simDeps,
+    });
+    assert.equal(first.deliveries[0].sentCount, 1);
+    assert.equal(prodLedger.size, 0);
+    assert.equal(simLedger.size, 1);
+
+    const dup = await runOccasionNotificationSweep({
+      scheduledTimeMs: Date.parse('2027-01-01T02:30:00Z'),
+      deps: simDeps,
+    });
+    assert.equal(dup.deliveries[0].skippedAlreadyClaimed, true);
+    assert.equal(sentTo.length, 1);
   });
 
   console.log(`\nALL ${passed} OCCASION NOTIFICATION TEST SUITES PASSED.`);

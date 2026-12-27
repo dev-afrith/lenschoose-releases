@@ -267,3 +267,81 @@ export async function runOccasionNotificationSweep(params: {
 
   return result;
 }
+
+export const AUTHORIZED_SIMULATION_UID = '5aw0an8BsuNsqcxVqAizXqoViuG2';
+
+export interface OccasionSimulationInput {
+  scheduledTimeIso?: string;
+  recipientUid?: string;
+  recipientUids?: unknown;
+  dryRun?: boolean;
+  simulationKey?: string;
+}
+
+export type OccasionSimulationValidationResult =
+  | {
+      ok: true;
+      scheduledTimeMs: number;
+      recipientUid: string;
+      dryRun: boolean;
+      simulationKey: string;
+    }
+  | { ok: false; status: number; error: string };
+
+/**
+ * Validates isolated occasion simulation requests:
+ * - dryRun defaults to true.
+ * - Rejects multiple/array recipientUids or unauthorized UIDs.
+ * - Requires explicit allowLiveSimulation flag for live (dryRun=false) sends.
+ */
+export function validateOccasionSimulationRequest(
+  body: OccasionSimulationInput,
+  allowLiveSimulation: boolean,
+): OccasionSimulationValidationResult {
+  const dryRun = body.dryRun !== false;
+
+  if (body.recipientUids !== undefined) {
+    return { ok: false, status: 403, error: 'Simulation allows at most one authorized recipientUid' };
+  }
+
+  const rawUid = typeof body.recipientUid === 'string' ? body.recipientUid.trim() : '';
+  if (!dryRun) {
+    if (!allowLiveSimulation) {
+      return { ok: false, status: 403, error: 'Live occasion simulation is disabled in production' };
+    }
+    if (!rawUid || rawUid !== AUTHORIZED_SIMULATION_UID) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Forbidden: live simulation is restricted to the authorized test account',
+      };
+    }
+  } else if (rawUid && rawUid !== AUTHORIZED_SIMULATION_UID) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Forbidden: simulation is restricted to the authorized test account',
+    };
+  }
+
+  let scheduledTimeMs = Date.now();
+  if (typeof body.scheduledTimeIso === 'string' && body.scheduledTimeIso.trim()) {
+    const parsed = Date.parse(body.scheduledTimeIso.trim());
+    if (!Number.isFinite(parsed)) {
+      return { ok: false, status: 400, error: 'Invalid scheduledTimeIso' };
+    }
+    scheduledTimeMs = parsed;
+  }
+
+  const rawKey = typeof body.simulationKey === 'string' ? body.simulationKey.trim() : '';
+  const simulationKey =
+    rawKey && /^[a-zA-Z0-9_-]{1,64}$/.test(rawKey) ? rawKey : 'default';
+
+  return {
+    ok: true,
+    scheduledTimeMs,
+    recipientUid: rawUid || AUTHORIZED_SIMULATION_UID,
+    dryRun,
+    simulationKey,
+  };
+}
