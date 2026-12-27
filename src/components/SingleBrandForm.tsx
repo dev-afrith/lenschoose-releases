@@ -8,6 +8,7 @@ import {
   getVariationPriceForBrand,
   isCategoryManualPricingAllowed,
   isVariationApplicableToBrand,
+  MANUAL_VARIATION_ID,
   sanitizeDecimalInput,
 } from '../types/lenschoose';
 
@@ -93,6 +94,21 @@ export function SingleBrandForm({
   };
 
   const handleSelectCoatingVariation = (categoryId: string, variationId: string) => {
+    if (variationId === MANUAL_VARIATION_ID) {
+      onUpdateColumn(column.columnId, (prev) => {
+        const nextSelections = { ...(prev.coatingSelections ?? {}) };
+        const existingManual = nextSelections[categoryId]?.manualAmount ?? '';
+        nextSelections[categoryId] = {
+          included: true,
+          variationId: MANUAL_VARIATION_ID,
+          variationTitle: 'Manual Price',
+          manualAmount: existingManual,
+        };
+        return { ...prev, coatingSelections: nextSelections };
+      });
+      return;
+    }
+
     const variation = activeCoatingVariations.find((v) => v.id === variationId);
     onUpdateColumn(column.columnId, (prev) => {
       const nextSelections = { ...(prev.coatingSelections ?? {}) };
@@ -283,19 +299,26 @@ export function SingleBrandForm({
             </h3>
             <div className="space-y-3">
               {activeCoatingCategories.map((cat) => {
-                const hasConfigured = coatingVariations.some((v) => v.categoryId === cat.id);
+                const hasConfigured = activeCoatingVariations.some((v) => v.categoryId === cat.id);
+                const manualAllowed = isCategoryManualPricingAllowed(cat);
                 if (hasConfigured) {
                   const sel = column.coatingSelections?.[cat.id];
                   const included = Boolean(sel?.included);
                   const applicable = activeCoatingVariations.filter(
                     (v) => v.categoryId === cat.id && isVariationApplicableToBrand(v, column.brandId),
                   );
-                  const selectedVar = sel?.variationId
+                  const isManualSelected = manualAllowed && sel?.variationId === MANUAL_VARIATION_ID;
+                  const selectedVar = !isManualSelected && sel?.variationId
                     ? applicable.find((v) => v.id === sel.variationId)
                     : undefined;
                   const appliedPrice = selectedVar
                     ? getVariationPriceForBrand(selectedVar, column.brandId)
                     : null;
+                  const selectValue = isManualSelected
+                    ? MANUAL_VARIATION_ID
+                    : selectedVar
+                      ? selectedVar.id
+                      : '';
 
                   return (
                     <div
@@ -318,18 +341,18 @@ export function SingleBrandForm({
                             <span className="text-xs text-[var(--lc-warn-text)] font-medium">
                               Select a brand first
                             </span>
-                          ) : applicable.length === 0 ? (
-                            <span className="text-xs text-[var(--lc-text-subtle)]">
-                              No active variations for this brand
+                          ) : applicable.length === 0 && !manualAllowed ? (
+                            <span className="text-xs text-[var(--lc-text-subtle)] italic">
+                              No selectable pricing options
                             </span>
                           ) : (
                             <>
                               <select
                                 aria-label={`${cat.title} variation`}
-                                value={sel?.variationId ?? ''}
+                                value={selectValue}
                                 onChange={(e) => handleSelectCoatingVariation(cat.id, e.target.value)}
                                 className={`flex-1 min-w-[180px] h-10 px-3 rounded-lg border bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${
-                                  !selectedVar
+                                  !selectedVar && !isManualSelected
                                     ? 'border-amber-500'
                                     : 'border-[var(--lc-border-strong)]'
                                 }`}
@@ -340,8 +363,26 @@ export function SingleBrandForm({
                                     {v.title} — {formatCurrency(getVariationPriceForBrand(v, column.brandId))}
                                   </option>
                                 ))}
+                                {manualAllowed && (
+                                  <option value={MANUAL_VARIATION_ID}>Manual Price Entry</option>
+                                )}
                               </select>
-                              {appliedPrice !== null ? (
+                              {isManualSelected ? (
+                                <div className="relative flex items-center w-full sm:w-44">
+                                  <span className="absolute left-3 text-sm font-semibold text-[var(--lc-text-muted)] pointer-events-none">
+                                    ₹
+                                  </span>
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    aria-label={`${cat.title} manual price`}
+                                    placeholder="0"
+                                    value={sel?.manualAmount ?? ''}
+                                    onChange={(e) => handleManualCoatingAmount(cat.id, e.target.value)}
+                                    className="w-full h-10 pl-7 pr-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+                                  />
+                                </div>
+                              ) : appliedPrice !== null ? (
                                 <span className="font-mono-tabular text-sm font-bold text-[var(--lc-accent-text)]">
                                   {formatCurrency(appliedPrice)}
                                 </span>

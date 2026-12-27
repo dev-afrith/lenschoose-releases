@@ -79,6 +79,16 @@ interface ReleaseNotifyBody {
   versionCode: number;
   releaseUrl?: string;
   sha256?: string;
+  title?: string;
+  message?: string;
+}
+
+interface OfficialNotifyBody {
+  notificationId?: string;
+  title: string;
+  message: string;
+  recipientUids?: string[];
+  targetType?: 'all' | 'selected';
 }
 
 const GOOGLE_JWK_URL =
@@ -1417,8 +1427,11 @@ export default {
       const allowedTokenIds = allowTokensRaw
         ? new Set(allowTokensRaw.split(',').map((s) => s.trim()).filter(Boolean))
         : null;
-      const title = 'New Update Available';
-      const bodyText = `LensChoose v${relBody.versionName} is now available. Tap to download and use the latest version.`;
+      const title = (relBody.title?.trim() || 'New Update Available').slice(0, 120);
+      const bodyText = (
+        relBody.message?.trim() ||
+        `LensChoose v${relBody.versionName} is now available. Tap to download and use the latest version.`
+      ).slice(0, 1000);
       let sentCount = 0;
       let failedCount = 0;
       let skippedCount = 0;
@@ -1464,6 +1477,130 @@ export default {
         sentCount,
         failedCount,
         skippedCount,
+      });
+    }
+
+    // --- Route: /official-notify (Authorized official "Krishna Eye Care · LensChoose" notifications) ---
+    if (pathname === '/official-notify') {
+      if (!env.RELEASE_TRIGGER_SECRET) {
+        return jsonResponse({ error: 'Official notification secret is not configured' }, 503);
+      }
+      const authHeader = request.headers.get('Authorization') || '';
+      const provided = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+      if (!provided || !timingSafeEqualStr(provided, env.RELEASE_TRIGGER_SECRET)) {
+        return jsonResponse({ error: 'Unauthorized official notification trigger' }, 401);
+      }
+
+      let offBody: OfficialNotifyBody;
+      try {
+        offBody = (await request.json()) as OfficialNotifyBody;
+      } catch {
+        return jsonResponse({ error: 'Invalid JSON body' }, 400);
+      }
+      const cleanTitle = offBody.title?.trim().slice(0, 120);
+      const cleanMessage = offBody.message?.trim().slice(0, 2000);
+      if (!cleanTitle || !cleanMessage) {
+        return jsonResponse({ error: 'title and message are required' }, 400);
+      }
+
+      const notifId =
+        offBody.notificationId && /^[a-zA-Z0-9_-]{4,128}$/.test(offBody.notificationId)
+          ? offBody.notificationId
+          : `official_${Date.now()}`;
+
+      const dedupErr = await checkRateLimitAndDedup('official_bot', notifId);
+      if (dedupErr) {
+        return jsonResponse({ error: dedupErr }, 429);
+      }
+
+      const accessToken = await getGoogleAccessToken(env);
+      const allUsers = await firestoreListUsersForOccasions(env, accessToken);
+      const requestedSet =
+        Array.isArray(offBody.recipientUids) && offBody.recipientUids.length > 0
+          ? new Set(offBody.recipientUids.filter((u) => /^[a-zA-Z0-9_-]{1,128}$/.test(u)))
+          : null;
+
+      const eligible = allUsers.filter((u) => {
+        if (u.deleted || u.disabled) return false;
+        const approved = u.isAdmin || !u.approvalStatus || u.approvalStatus === 'approved';
+        if (!approved) return false;
+        if (requestedSet && !requestedSet.has(u.uid)) return false;
+        return true;
+      });
+
+      const nowIso = new Date().toISOString();
+      const recipientUids = eligible.map((u) => u.uid).slice(0, 500);
+      const writes: Record<string, unknown>[] = [
+        {
+          update: {
+            name: firestoreDocumentName(env, `notifications/${notifId}`),
+            fields: {
+              title: { stringValue: cleanTitle },
+              message: { stringValue: cleanMessage },
+              senderUid: { stringValue: 'system' },
+              senderName: { stringValue: 'Krishna Eye Care · LensChoose' },
+              senderEmail: { stringValue: 'system@lenschoose.app' },
+              targetType: { stringValue: requestedSet ? 'selected' : 'all' },
+              recipientUids: {
+                arrayValue: { values: recipientUids.map((u) => ({ stringValue: u })) },
+              },
+              recipientCount: { integerValue: String(recipientUids.length) },
+              type: { stringValue: 'notification' },
+              createdAt: { timestampValue: nowIso },
+            },
+          },
+        },
+      ];
+      for (const r of eligible.slice(0, 500)) {
+        writes.push({
+          update: {
+            name: firestoreDocumentName(env, `notifications/${notifId}/recipients/${r.uid}`),
+            fields: {
+              uid: { stringValue: r.uid },
+              displayName: { stringValue: (r.displayName || 'Staff').slice(0, 120) },
+              email: { stringValue: (r.email || '').slice(0, 200) },
+              ...(r.photoURL ? { photoURL: { stringValue: r.photoURL.slice(0, 2000) } } : {}),
+              read: { booleanValue: false },
+              readAt: { nullValue: null },
+              createdAt: { timestampValue: nowIso },
+            },
+          },
+        });
+      }
+      for (let i = 0; i < writes.length; i += 400) {
+        await firestoreCommit(env, accessToken, writes.slice(i, i + 400));
+      }
+
+      const seenTokens = new Set<string>();
+      let sentCount = 0;
+      let failedCount = 0;
+      for (const u of eligible) {
+        const tokens = await firestoreListFcmTokens(env, accessToken, u.uid);
+        for (const t of tokens) {
+          const tok = t.token.trim();
+          if (!tok || seenTokens.has(tok)) continue;
+          seenTokens.add(tok);
+          const outcome = await sendFcmMessage(
+            env,
+            accessToken,
+            tok,
+            cleanTitle,
+            cleanMessage,
+            { notificationId: notifId, type: 'notification' },
+            t.appVersionCode,
+          );
+          if (outcome === 'sent') sentCount++;
+          else failedCount++;
+        }
+      }
+
+      return jsonResponse({
+        ok: true,
+        notificationId: notifId,
+        recipientCount: recipientUids.length,
+        uniqueTokenCount: seenTokens.size,
+        sentCount,
+        failedCount,
       });
     }
 

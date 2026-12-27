@@ -10,6 +10,7 @@ import {
   getVariationPriceForBrand,
   isCategoryManualPricingAllowed,
   isVariationApplicableToBrand,
+  MANUAL_VARIATION_ID,
   sanitizeDecimalInput,
 } from '../types/lenschoose';
 import { BrandMediaViewerModal } from './BrandMediaViewerModal';
@@ -120,6 +121,21 @@ export function ExcelMultiBrandSheet({
     categoryId: string,
     variationId: string,
   ) => {
+    if (variationId === MANUAL_VARIATION_ID) {
+      onUpdateColumn(columnId, (prev) => {
+        const nextSelections = { ...(prev.coatingSelections ?? {}) };
+        const existingManual = nextSelections[categoryId]?.manualAmount ?? '';
+        nextSelections[categoryId] = {
+          included: true,
+          variationId: MANUAL_VARIATION_ID,
+          variationTitle: 'Manual Price',
+          manualAmount: existingManual,
+        };
+        return { ...prev, coatingSelections: nextSelections };
+      });
+      return;
+    }
+
     const variation = activeCoatingVariations.find((v) => v.id === variationId);
     onUpdateColumn(columnId, (prev) => {
       const nextSelections = { ...(prev.coatingSelections ?? {}) };
@@ -411,7 +427,8 @@ export function ExcelMultiBrandSheet({
             </tr>
 
             {activeCoatingCategories.map((cat) => {
-              const hasConfigured = coatingVariations.some((v) => v.categoryId === cat.id);
+              const hasConfigured = activeCoatingVariations.some((v) => v.categoryId === cat.id);
+              const manualAllowed = isCategoryManualPricingAllowed(cat);
               if (hasConfigured) {
                 return (
                   <tr key={cat.id} className="hover:bg-[var(--lc-hover)]">
@@ -428,12 +445,18 @@ export function ExcelMultiBrandSheet({
                       const applicable = activeCoatingVariations.filter(
                         (v) => v.categoryId === cat.id && isVariationApplicableToBrand(v, col.brandId),
                       );
-                      const selectedVar = sel?.variationId
+                      const isManualSelected = manualAllowed && sel?.variationId === MANUAL_VARIATION_ID;
+                      const selectedVar = !isManualSelected && sel?.variationId
                         ? applicable.find((v) => v.id === sel.variationId)
                         : undefined;
                       const appliedPrice = selectedVar
                         ? getVariationPriceForBrand(selectedVar, col.brandId)
                         : null;
+                      const selectValue = isManualSelected
+                        ? MANUAL_VARIATION_ID
+                        : selectedVar
+                          ? selectedVar.id
+                          : '';
 
                       return (
                         <td key={col.columnId} className={`border-r border-[var(--lc-border)] last:border-r-0 align-top ${cellPad}`}>
@@ -454,25 +477,27 @@ export function ExcelMultiBrandSheet({
                             </label>
 
                             {included && (
-                              <div className="space-y-1">
+                              <div className="space-y-1.5">
                                 {!col.brandId ? (
                                   <div className="text-[10px] text-[var(--lc-warn-text)]">
                                     Select brand first
                                   </div>
-                                ) : applicable.length === 0 ? (
-                                  <div className="text-[10px] text-[var(--lc-text-subtle)]">
-                                    No active variations
+                                ) : applicable.length === 0 && !manualAllowed ? (
+                                  <div className="text-[10px] text-[var(--lc-text-subtle)] italic">
+                                    No selectable pricing options
                                   </div>
                                 ) : (
                                   <>
                                     <select
                                       aria-label={`Brand ${idx + 1} ${cat.title} variation`}
-                                      value={sel?.variationId ?? ''}
+                                      value={selectValue}
                                       onChange={(e) =>
                                         handleSelectCoatingVariation(col.columnId, cat.id, e.target.value)
                                       }
                                       className={`w-full min-w-0 rounded border bg-[var(--lc-input)] text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls} ${
-                                        !selectedVar ? 'border-amber-500' : 'border-[var(--lc-border-strong)]'
+                                        !selectedVar && !isManualSelected
+                                          ? 'border-amber-500'
+                                          : 'border-[var(--lc-border-strong)]'
                                       }`}
                                     >
                                       <option value="">Select Variation</option>
@@ -481,8 +506,28 @@ export function ExcelMultiBrandSheet({
                                           {v.title} — {formatCurrency(getVariationPriceForBrand(v, col.brandId))}
                                         </option>
                                       ))}
+                                      {manualAllowed && (
+                                        <option value={MANUAL_VARIATION_ID}>Manual Price Entry</option>
+                                      )}
                                     </select>
-                                    {appliedPrice !== null ? (
+                                    {isManualSelected ? (
+                                      <div className="relative flex items-center">
+                                        <span className="absolute left-2 text-[11px] font-semibold text-[var(--lc-text-muted)] pointer-events-none">
+                                          ₹
+                                        </span>
+                                        <input
+                                          type="text"
+                                          inputMode="decimal"
+                                          aria-label={`Brand ${idx + 1} ${cat.title} manual price`}
+                                          placeholder="0"
+                                          value={sel?.manualAmount ?? ''}
+                                          onChange={(e) =>
+                                            handleManualCoatingAmount(col.columnId, cat.id, e.target.value)
+                                          }
+                                          className={`w-full min-w-0 pl-5 rounded border border-[var(--lc-border-strong)] bg-[var(--lc-input)] font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${inputCls}`}
+                                        />
+                                      </div>
+                                    ) : appliedPrice !== null ? (
                                       <div className="font-mono-tabular text-[11px] font-bold text-[var(--lc-accent-text)]">
                                         {formatCurrency(appliedPrice)}
                                       </div>

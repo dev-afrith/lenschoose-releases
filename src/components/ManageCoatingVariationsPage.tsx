@@ -1095,10 +1095,10 @@ export function ManageCoatingVariationsPage({
                 Allow Manual Price Entry
               </div>
               <div className="text-[11px] text-[var(--lc-text-subtle)]">
-                {categoryVariations.length > 0
-                  ? 'Active variations are configured. Calculation screens use configured variations only (manual entry cannot bypass unavailable variations).'
-                  : manualAllowed
-                    ? 'No variations configured yet. Staff can enter prices manually in calculations.'
+                {manualAllowed
+                  ? 'When enabled, users can select configured variations or manually enter a custom price in the Calculation Sheet.'
+                  : categoryVariations.length > 0
+                    ? 'Active variations are configured. Calculation screens use configured variations only.'
                     : 'No variations configured and manual entry disabled. Calculations will show "Not configured".'}
               </div>
             </div>
@@ -1354,9 +1354,9 @@ export function ManageCoatingVariationsPage({
                   ? 'No variations'
                   : `${activeCount} active / ${allVars.length} total`}
               </span>
-              {allVars.length === 0 && (
+              {(manualAllowed || allVars.length === 0) && (
                 <span className="px-1.5 py-0.5 rounded bg-[var(--lc-surface-alt)] border border-[var(--lc-border)]">
-                  {manualAllowed ? 'Manual entry enabled' : 'Not configured'}
+                  {manualAllowed ? 'Manual Entry Enabled' : 'Not configured'}
                 </span>
               )}
             </div>

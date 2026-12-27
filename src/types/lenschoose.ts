@@ -210,6 +210,8 @@ export function isDefaultCoatingCategory(categoryId: string): boolean {
   return DEFAULT_COATING_CATEGORY_IDS.has(categoryId);
 }
 
+export const MANUAL_VARIATION_ID = '__manual__';
+
 export function isCategoryManualPricingAllowed(cat: CoatingCategory): boolean {
   if (typeof cat.allowManualPricing === 'boolean') {
     return cat.allowManualPricing;
@@ -419,20 +421,38 @@ export function computeBrandCosts(
       if (hasConfiguredVariations) {
         const sel = col.coatingSelections?.[cat.id];
         if (sel?.included) {
-          const matchedVar = sel.variationId
-            ? catVariations.find((v) => v.id === sel.variationId)
-            : undefined;
           let price = 0;
           let variationTitle = sel.variationTitle;
-          if (matchedVar && isVariationApplicableToBrand(matchedVar, col.brandId)) {
-            price = getVariationPriceForBrand(matchedVar, col.brandId);
-            variationTitle = matchedVar.title;
-          } else if (typeof sel.appliedPrice === 'number' && Number.isFinite(sel.appliedPrice) && sel.variationTitle) {
-            // Preserve previously applied quotation snapshot if variation was later deactivated
-            price = sel.appliedPrice;
+          let isManualEntry = false;
+
+          if (sel.variationId === MANUAL_VARIATION_ID) {
+            if (isCategoryManualPricingAllowed(cat)) {
+              price = parseAmount(sel.manualAmount ?? '');
+              variationTitle = 'Manual Price';
+              isManualEntry = true;
+            } else {
+              // Admin disabled manual pricing: exclude stale manual entry
+              hasPendingVariationSelection = true;
+            }
           } else {
-            hasPendingVariationSelection = true;
+            const matchedVar = sel.variationId
+              ? catVariations.find((v) => v.id === sel.variationId)
+              : undefined;
+            if (matchedVar && isVariationApplicableToBrand(matchedVar, col.brandId)) {
+              price = getVariationPriceForBrand(matchedVar, col.brandId);
+              variationTitle = matchedVar.title;
+            } else if (
+              typeof sel.appliedPrice === 'number' &&
+              Number.isFinite(sel.appliedPrice) &&
+              sel.variationTitle
+            ) {
+              // Preserve previously applied quotation snapshot if variation was later deactivated
+              price = sel.appliedPrice;
+            } else {
+              hasPendingVariationSelection = true;
+            }
           }
+
           totalCategoryCost += price;
           if (sel.variationId && variationTitle) {
             appliedCoatings.push({
@@ -441,6 +461,7 @@ export function computeBrandCosts(
               variationId: sel.variationId,
               variationTitle,
               price,
+              ...(isManualEntry ? { isManualLegacy: true } : {}),
             });
           }
           if (cat.legacyKey === 'arc') arc = price;
