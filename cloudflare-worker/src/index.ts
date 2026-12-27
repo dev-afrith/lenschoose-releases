@@ -4,6 +4,12 @@ import {
   type AuthRegistrationCandidate,
 } from './registration-recovery';
 import {
+  type BatchableToken,
+  DEFAULT_MAX_TOKENS_PER_BATCH,
+  planTokenBatch,
+  shortTokenKey,
+} from './delivery-batcher';
+import {
   classifyFcmErrorOutcome,
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
@@ -88,6 +94,7 @@ interface ReleaseNotifyBody {
   sha256?: string;
   title?: string;
   message?: string;
+  cursor?: number;
 }
 
 interface OfficialNotifyBody {
@@ -841,6 +848,84 @@ async function firestoreListFcmTokens(
     .filter((t) => Boolean(t.token));
 }
 
+/**
+ * Fetches ALL FCM tokens across all users in a single Firestore collectionGroup
+ * query (1 subrequest instead of N per-user requests).
+ */
+async function firestoreListAllFcmTokens(
+  env: Env,
+  accessToken: string,
+): Promise<Map<string, BatchableToken[]>> {
+  const dbId = env.FIREBASE_DATABASE_ID || '(default)';
+  const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(dbId)}/documents:runQuery`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId: 'fcmTokens', allDescendants: true }],
+        limit: 500,
+      },
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Firestore collectionGroup fcmTokens failed (${res.status})`);
+  }
+  const rows = (await res.json()) as Array<{
+    document?: {
+      name: string;
+      fields?: {
+        token?: { stringValue?: string };
+        uid?: { stringValue?: string };
+        appVersionCode?: { integerValue?: string };
+      };
+    };
+  }>;
+  const byUid = new Map<string, BatchableToken[]>();
+  for (const row of rows) {
+    const doc = row.document;
+    if (!doc?.name) continue;
+    const match = /\/users\/([^/]+)\/fcmTokens\/([^/]+)$/.exec(doc.name);
+    if (!match) continue;
+    const uid = match[1];
+    const tokenId = match[2];
+    const fieldUid = doc.fields?.uid?.stringValue;
+    if (fieldUid && fieldUid !== uid) continue;
+    const token = (doc.fields?.token?.stringValue || '').trim();
+    if (!token) continue;
+    const appVersionCode = doc.fields?.appVersionCode?.integerValue
+      ? Number(doc.fields.appVersionCode.integerValue)
+      : undefined;
+    const list = byUid.get(uid) ?? [];
+    list.push({ uid, tokenId, token, appVersionCode });
+    byUid.set(uid, list);
+  }
+  return byUid;
+}
+
+/**
+ * Deletes multiple conclusively invalid FCM tokens in one batched Firestore commit.
+ */
+async function firestoreBatchDeleteInvalidTokens(
+  env: Env,
+  accessToken: string,
+  targets: Array<{ uid: string; tokenId: string }>,
+): Promise<void> {
+  if (targets.length === 0) return;
+  const writes = targets.map((t) => ({
+    delete: firestoreDocumentName(env, `users/${t.uid}/fcmTokens/${t.tokenId}`),
+  }));
+  await firestoreCommit(env, accessToken, writes).catch((err) => {
+    console.error('Failed to batch-delete invalid FCM tokens', {
+      count: targets.length,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  });
+}
+
 async function firestoreListCollectionIds(
   env: Env,
   accessToken: string,
@@ -1031,6 +1116,9 @@ async function firestoreListUsersForOccasions(
 
 async function runOccasionNotifications(env: Env, scheduledTime: number): Promise<void> {
   let cachedAccessToken: string | null = null;
+  let cachedTombstoneIds: Set<string> | null = null;
+  let cachedTokensByUid: Map<string, BatchableToken[]> | null = null;
+  const pendingInvalidDeletes: Array<{ uid: string; tokenId: string }> = [];
   const ensureToken = async (): Promise<string> => {
     if (!cachedAccessToken) {
       cachedAccessToken = await getGoogleAccessToken(env);
@@ -1051,19 +1139,20 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
         return firestoreListUsersForOccasions(env, tok);
       },
       hasTombstone: async (uid) => {
-        const tok = await ensureToken();
-        const snap = await firestoreGetDoc(
-          env,
-          tok,
-          `staffRegistrationTombstones/${encodeURIComponent(uid)}`,
-        );
-        return snap.exists;
+        if (!cachedTombstoneIds) {
+          const tok = await ensureToken();
+          const docs = await firestoreListCollectionIds(env, tok, 'staffRegistrationTombstones');
+          cachedTombstoneIds = new Set(docs.map((d) => d.id).filter(Boolean));
+        }
+        return cachedTombstoneIds.has(uid);
       },
       listUserFcmTokens: async (uid) => {
-        const tok = await ensureToken();
-        const list = await firestoreListFcmTokens(env, tok, uid);
-        return list.map((t, idx) => ({
-          tokenId: t.name.split('/').pop() || `tok_${idx}`,
+        if (!cachedTokensByUid) {
+          const tok = await ensureToken();
+          cachedTokensByUid = await firestoreListAllFcmTokens(env, tok);
+        }
+        return (cachedTokensByUid.get(uid) ?? []).map((t) => ({
+          tokenId: t.tokenId,
           token: t.token,
           appVersionCode: t.appVersionCode,
         }));
@@ -1184,15 +1273,7 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
           ttlSeconds,
         );
         if (raw === 'invalid' && uid && tokenId && !tokenId.startsWith('tok_')) {
-          await firestoreCommit(env, tok, [
-            { delete: firestoreDocumentName(env, `users/${uid}/fcmTokens/${tokenId}`) },
-          ]).catch((err) => {
-            console.error('Failed to delete invalid FCM token', {
-              uid,
-              tokenPrefix: tokenId.slice(0, 8),
-              error: err instanceof Error ? err.message : String(err),
-            });
-          });
+          pendingInvalidDeletes.push({ uid, tokenId });
         }
         const mapped: FcmDeliveryOutcome =
           raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';
@@ -1200,6 +1281,10 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
       },
     },
   });
+
+  if (pendingInvalidDeletes.length > 0 && cachedAccessToken) {
+    await firestoreBatchDeleteInvalidTokens(env, cachedAccessToken, pendingInvalidDeletes);
+  }
 
   if (result.skippedProvisional.length > 0) {
     console.warn(
@@ -1446,14 +1531,34 @@ export default {
       }
 
       const allowTokensRaw = (env.RELEASE_NOTIFY_ALLOWED_TOKEN_IDS || '').trim();
-      const dedupKey = `release_v${relBody.versionCode}_${allowTokensRaw || 'all'}`;
-      const limitErr = await checkRateLimitAndDedup('release_bot', dedupKey);
-      if (limitErr) {
-        return jsonResponse({ error: limitErr }, 429);
+      const cursor = typeof relBody.cursor === 'number' && relBody.cursor > 0 ? Math.floor(relBody.cursor) : 0;
+      const ledgerId = `release_v${relBody.versionCode}_${allowTokensRaw || 'all'}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+
+      // Rate-limit first batch via Cache API; continuation batches rely on durable ledger keys.
+      if (cursor === 0) {
+        const limitErr = await checkRateLimitAndDedup('release_bot', ledgerId);
+        if (limitErr) {
+          return jsonResponse({ error: limitErr }, 429);
+        }
       }
 
       const accessToken = await getGoogleAccessToken(env);
-      const users = await firestoreListCollectionIds(env, accessToken, 'users');
+      const [users, tokensByUid, ledgerSnap] = await Promise.all([
+        firestoreListCollectionIds(env, accessToken, 'users'),
+        firestoreListAllFcmTokens(env, accessToken),
+        firestoreGetDoc(env, accessToken, `releaseDeliveries/${ledgerId}`),
+      ]);
+
+      const readKeyArray = (fieldName: string): Set<string> => {
+        const values =
+          (ledgerSnap.fields?.[fieldName] as { arrayValue?: { values?: Array<{ stringValue?: string }> } } | undefined)
+            ?.arrayValue?.values ?? [];
+        return new Set(values.map((v) => v.stringValue || '').filter(Boolean));
+      };
+      const sentKeys = readKeyArray('sentKeys');
+      const invalidKeys = readKeyArray('invalidKeys');
+      const alreadyProcessedKeys = new Set<string>([...sentKeys, ...invalidKeys]);
+
       const allowlistRaw = (env.RELEASE_NOTIFY_ALLOWED_UIDS || '').trim();
       const allowedUids = allowlistRaw
         ? new Set(allowlistRaw.split(',').map((s) => s.trim()).filter(Boolean))
@@ -1466,65 +1571,126 @@ export default {
         relBody.message?.trim() ||
         `LensChoose v${relBody.versionName} is now available. Tap to download and use the latest version.`
       ).slice(0, 1000);
-      let sentCount = 0;
-      let failedCount = 0;
-      let skippedCount = 0;
+
+      const eligibleTokens: BatchableToken[] = [];
+      let skippedUserCount = 0;
+      let skippedVersionCount = 0;
 
       for (const u of users) {
         if (!u.id) continue;
         if (allowedUids && !allowedUids.has(u.id)) {
-          skippedCount++;
+          skippedUserCount++;
           continue;
         }
         const role = u.fields?.role?.stringValue;
         const approval = u.fields?.approvalStatus?.stringValue;
         const isApproved = role === 'admin' || !approval || approval === 'approved';
         if (!isApproved) {
-          skippedCount++;
+          skippedUserCount++;
           continue;
         }
 
-        const tokens = await firestoreListFcmTokens(env, accessToken, u.id);
+        const tokens = tokensByUid.get(u.id) ?? [];
         for (const t of tokens) {
-          const tokenId = t.name.split('/').pop() || '';
-          if (allowedTokenIds && !allowedTokenIds.has(tokenId)) {
-            skippedCount++;
+          if (allowedTokenIds && !allowedTokenIds.has(t.tokenId)) {
+            skippedVersionCount++;
             continue;
           }
           if (!isDeviceEligibleForUpdate(t.appVersionCode, relBody.versionCode)) {
-            skippedCount++;
+            skippedVersionCount++;
             continue;
           }
-          const outcome = await sendFcmMessage(env, accessToken, t.token, title, bodyText, {
+          eligibleTokens.push(t);
+        }
+      }
+
+      const plan = planTokenBatch({
+        tokens: eligibleTokens,
+        alreadyProcessedKeys,
+        overheadSubrequests: 8,
+        maxTokensPerBatch: DEFAULT_MAX_TOKENS_PER_BATCH,
+        cursor: 0,
+      });
+
+      let sentCount = 0;
+      let failedCount = 0;
+      let invalidTokenCount = 0;
+      const invalidDeletes: Array<{ uid: string; tokenId: string }> = [];
+
+      for (const t of plan.batch) {
+        const key = shortTokenKey(t.token);
+        const outcome = await sendFcmMessage(
+          env,
+          accessToken,
+          t.token,
+          title,
+          bodyText,
+          {
             type: 'app_update',
             versionCode: String(relBody.versionCode),
             versionName: relBody.versionName,
-          }, t.appVersionCode);
-          if (outcome === 'sent') {
-            sentCount++;
-          } else {
-            if (outcome === 'invalid' && tokenId) {
-              await firestoreCommit(env, accessToken, [
-                { delete: firestoreDocumentName(env, `users/${u.id}/fcmTokens/${tokenId}`) },
-              ]).catch((err) => {
-                console.error('Failed to delete invalid FCM token', {
-                  uid: u.id,
-                  tokenPrefix: tokenId.slice(0, 8),
-                  error: err instanceof Error ? err.message : String(err),
-                });
-              });
-            }
-            failedCount++;
-          }
+          },
+          t.appVersionCode,
+        );
+        if (outcome === 'sent') {
+          sentKeys.add(key);
+          sentCount++;
+        } else if (outcome === 'invalid') {
+          invalidKeys.add(key);
+          invalidTokenCount++;
+          if (t.tokenId) invalidDeletes.push({ uid: t.uid, tokenId: t.tokenId });
+        } else {
+          failedCount++;
         }
       }
+
+      const nowIso = new Date().toISOString();
+      const ledgerWrites: unknown[] = [
+        {
+          update: {
+            name: firestoreDocumentName(env, `releaseDeliveries/${ledgerId}`),
+            fields: {
+              versionName: { stringValue: relBody.versionName },
+              versionCode: { integerValue: String(relBody.versionCode) },
+              status: { stringValue: plan.hasMore ? 'in_progress' : 'completed' },
+              sentKeys: { arrayValue: { values: [...sentKeys].map((k) => ({ stringValue: k })) } },
+              invalidKeys: { arrayValue: { values: [...invalidKeys].map((k) => ({ stringValue: k })) } },
+              totalSentCount: { integerValue: String(sentKeys.size) },
+              totalInvalidCount: { integerValue: String(invalidKeys.size) },
+              skippedUserCount: { integerValue: String(skippedUserCount) },
+              skippedVersionCount: { integerValue: String(skippedVersionCount) },
+              updatedAt: { timestampValue: nowIso },
+            },
+          },
+        },
+        ...invalidDeletes.map((t) => ({
+          delete: firestoreDocumentName(env, `users/${t.uid}/fcmTokens/${t.tokenId}`),
+        })),
+      ];
+      await firestoreCommit(env, accessToken, ledgerWrites).catch((err) => {
+        console.error('Failed to persist release ledger / delete invalid tokens', {
+          ledgerId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
 
       return jsonResponse({
         ok: true,
         versionName: relBody.versionName,
+        versionCode: relBody.versionCode,
+        completed: !plan.hasMore,
+        hasMore: plan.hasMore,
+        nextCursor: plan.hasMore ? sentKeys.size + invalidKeys.size : null,
+        batchSize: plan.batch.length,
         sentCount,
+        invalidTokenCount,
         failedCount,
-        skippedCount,
+        totalSentCount: sentKeys.size,
+        totalInvalidCount: invalidKeys.size,
+        skippedUserCount,
+        skippedVersionCount,
+        skippedAlreadyDelivered: plan.skippedAlreadyDelivered,
+        estimatedSubrequests: plan.estimatedSubrequests,
       });
     }
 

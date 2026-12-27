@@ -59,7 +59,16 @@ jobs:
             exit 1
           fi
 
-          curl -fsSL -X POST "${WORKER_URL}/release-notify" \
-            -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
-            -H "Content-Type: application/json" \
-            -d "{\"versionName\":\"${VERSION_NAME}\",\"versionCode\":${VERSION_CODE},\"sha256\":\"${SHA256}\",\"releaseUrl\":\"${APK_URL}\"}"
+          CURSOR=0
+          for BATCH in $(seq 1 30); do
+            RESP=$(curl -fsSL -X POST "${WORKER_URL}/release-notify" \
+              -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
+              -H "Content-Type: application/json" \
+              -d "{\"versionName\":\"${VERSION_NAME}\",\"versionCode\":${VERSION_CODE},\"sha256\":\"${SHA256}\",\"releaseUrl\":\"${APK_URL}\",\"cursor\":${CURSOR}}")
+            echo "Batch ${BATCH}: ${RESP}"
+            HAS_MORE=$(echo "$RESP" | jq -r '.hasMore // false')
+            if [ "$HAS_MORE" != "true" ]; then
+              break
+            fi
+            CURSOR=$(echo "$RESP" | jq -r '.nextCursor // 0')
+          done
