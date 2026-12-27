@@ -4,8 +4,10 @@ import {
   type AuthRegistrationCandidate,
 } from './registration-recovery';
 import {
+  classifyFcmErrorOutcome,
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
+  isClaimConflictError,
   isDeviceEligibleForUpdate,
   OCCASION_FCM_TTL_SECONDS,
   runOccasionNotificationSweep,
@@ -935,26 +937,22 @@ async function sendFcmMessage(
   if (fcmRes.ok) return 'sent';
   const errBody = await fcmRes.text().catch(() => '');
   let errorCode = '';
+  let errorMessage = '';
   try {
     const parsed = JSON.parse(errBody) as {
-      error?: { status?: string; details?: Array<{ errorCode?: string }> };
+      error?: { status?: string; message?: string; details?: Array<{ errorCode?: string }> };
     };
     errorCode =
       parsed.error?.details?.find((d) => d.errorCode)?.errorCode ||
       parsed.error?.status ||
       '';
+    errorMessage = parsed.error?.message || '';
   } catch {
     errorCode = '';
+    errorMessage = '';
   }
   console.warn('FCM send failed', { status: fcmRes.status, errorCode: errorCode || 'UNKNOWN' });
-  if (
-    fcmRes.status === 404 ||
-    errorCode === 'UNREGISTERED' ||
-    (fcmRes.status === 400 && errorCode === 'INVALID_ARGUMENT')
-  ) {
-    return 'invalid';
-  }
-  return 'error';
+  return classifyFcmErrorOutcome(fcmRes.status, errorCode, errorMessage);
 }
 
 async function checkRateLimitAndDedup(callerUid: string, notificationId: string): Promise<string | null> {
@@ -1092,12 +1090,7 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           // Precondition failed (409 / ALREADY_EXISTS / conditional write conflict) means another run already claimed this occasion
-          if (
-            msg.includes('conditional write conflict') ||
-            msg.includes('ALREADY_EXISTS') ||
-            msg.includes('409') ||
-            msg.includes('already exists')
-          ) {
+          if (isClaimConflictError(msg)) {
             return false;
           }
           throw err;
@@ -1760,12 +1753,7 @@ export default {
               return true;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
-              if (
-                msg.includes('conditional write conflict') ||
-                msg.includes('ALREADY_EXISTS') ||
-                msg.includes('409') ||
-                msg.includes('already exists')
-              ) {
+              if (isClaimConflictError(msg)) {
                 return false;
               }
               throw err;

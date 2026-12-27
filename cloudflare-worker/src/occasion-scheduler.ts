@@ -365,3 +365,36 @@ export function isDeviceEligibleForUpdate(
   }
   return true;
 }
+
+/**
+ * Classifies an FCM HTTP v1 response without treating generic payload
+ * INVALID_ARGUMENT errors as permanently invalid registration tokens.
+ */
+export function classifyFcmErrorOutcome(
+  status: number,
+  errorCode: string,
+  errorMessage: string,
+): 'sent' | 'invalid' | 'error' {
+  if (status >= 200 && status < 300) return 'sent';
+  if (status === 404 || errorCode === 'UNREGISTERED') return 'invalid';
+  if (
+    status === 400 &&
+    errorCode === 'INVALID_ARGUMENT' &&
+    /registration\s+token/i.test(errorMessage)
+  ) {
+    return 'invalid';
+  }
+  return 'error';
+}
+
+/**
+ * Detects duplicate/concurrent create-only Firestore ledger conflicts.
+ */
+export function isClaimConflictError(errorMessage: string): boolean {
+  return (
+    errorMessage.includes('conditional write conflict') ||
+    errorMessage.includes('ALREADY_EXISTS') ||
+    errorMessage.includes('409') ||
+    errorMessage.includes('already exists')
+  );
+}

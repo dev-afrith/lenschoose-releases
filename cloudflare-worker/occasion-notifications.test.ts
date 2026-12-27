@@ -12,8 +12,10 @@ import {
 } from './src/occasion-calendar';
 import {
   AUTHORIZED_SIMULATION_UID,
+  classifyFcmErrorOutcome,
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
+  isClaimConflictError,
   isDeviceEligibleForUpdate,
   isRecipientEligible,
   OCCASION_FCM_TTL_SECONDS,
@@ -511,6 +513,29 @@ async function run() {
     });
     assert.equal(dup.deliveries[0].skippedAlreadyClaimed, true);
     assert.equal(sentTo.length, 1);
+  });
+
+  await check('claimDeliveryLedger conflict detection catches conditional write conflicts only', () => {
+    assert.equal(isClaimConflictError('conditional write conflict'), true);
+    assert.equal(isClaimConflictError('ALREADY_EXISTS'), true);
+    assert.equal(isClaimConflictError('HTTP 409 conflict'), true);
+    assert.equal(isClaimConflictError('network timeout'), false);
+    assert.equal(isClaimConflictError('500 internal error'), false);
+  });
+
+  await check('FCM error classification distinguishes invalid tokens from payload errors', () => {
+    assert.equal(classifyFcmErrorOutcome(200, '', ''), 'sent');
+    assert.equal(classifyFcmErrorOutcome(404, 'UNREGISTERED', 'Requested entity was not found.'), 'invalid');
+    assert.equal(
+      classifyFcmErrorOutcome(400, 'INVALID_ARGUMENT', 'The registration token is not a valid FCM registration token'),
+      'invalid',
+    );
+    assert.equal(
+      classifyFcmErrorOutcome(400, 'INVALID_ARGUMENT', 'Invalid value at message.android.ttl'),
+      'error',
+    );
+    assert.equal(classifyFcmErrorOutcome(429, 'QUOTA_EXCEEDED', 'Too many requests'), 'error');
+    assert.equal(classifyFcmErrorOutcome(500, 'INTERNAL', 'Backend error'), 'error');
   });
 
   console.log(`\nALL ${passed} OCCASION NOTIFICATION TEST SUITES PASSED.`);
