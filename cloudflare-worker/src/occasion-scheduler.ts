@@ -61,6 +61,8 @@ export interface OccasionSweepDeps {
   ) => Promise<void>;
   sendFcm: (params: {
     token: string;
+    uid?: string;
+    tokenId?: string;
     title: string;
     body: string;
     notificationId: string;
@@ -209,7 +211,7 @@ export async function runOccasionNotificationSweep(params: {
 
     // Deduplicate identical FCM tokens while delivering to multiple devices of the same user
     const seenTokens = new Set<string>();
-    const targetTokens: UserFcmToken[] = [];
+    const targetTokens: Array<UserFcmToken & { uid: string }> = [];
 
     for (const user of eligibleUsers) {
       const userTokens = await deps.listUserFcmTokens(user.uid);
@@ -221,7 +223,7 @@ export async function runOccasionNotificationSweep(params: {
           continue;
         }
         seenTokens.add(clean);
-        targetTokens.push({ ...t, token: clean });
+        targetTokens.push({ ...t, uid: user.uid, token: clean });
       }
     }
     stats.uniqueTokenCount = targetTokens.length;
@@ -230,6 +232,8 @@ export async function runOccasionNotificationSweep(params: {
       for (const target of targetTokens) {
         let outcome = await deps.sendFcm({
           token: target.token,
+          uid: target.uid,
+          tokenId: target.tokenId,
           title: occasion.title,
           body: occasion.message,
           notificationId: occasion.notificationId,
@@ -244,6 +248,8 @@ export async function runOccasionNotificationSweep(params: {
           attempt += 1;
           outcome = await deps.sendFcm({
             token: target.token,
+            uid: target.uid,
+            tokenId: target.tokenId,
             title: occasion.title,
             body: occasion.message,
             notificationId: occasion.notificationId,
@@ -344,4 +350,18 @@ export function validateOccasionSimulationRequest(
     dryRun,
     simulationKey,
   };
+}
+
+/**
+ * Evaluates whether a device token should receive an update notification for `targetVersionCode`.
+ * Missing appVersionCode is treated as eligible (older build before versionCode tracking).
+ */
+export function isDeviceEligibleForUpdate(
+  appVersionCode: number | undefined,
+  targetVersionCode: number,
+): boolean {
+  if (typeof appVersionCode === 'number' && appVersionCode >= targetVersionCode) {
+    return false;
+  }
+  return true;
 }

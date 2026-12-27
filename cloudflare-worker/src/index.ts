@@ -6,6 +6,7 @@ import {
 import {
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
+  isDeviceEligibleForUpdate,
   OCCASION_FCM_TTL_SECONDS,
   runOccasionNotificationSweep,
   validateOccasionSimulationRequest,
@@ -1044,7 +1045,7 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
         const tok = await ensureToken();
         const list = await firestoreListFcmTokens(env, tok, uid);
         return list.map((t, idx) => ({
-          tokenId: `tok_${idx}`,
+          tokenId: t.name.split('/').pop() || `tok_${idx}`,
           token: t.token,
           appVersionCode: t.appVersionCode,
         }));
@@ -1152,7 +1153,7 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
           },
         ]);
       },
-      sendFcm: async ({ token, title, body, notificationId, appVersionCode, ttlSeconds }) => {
+      sendFcm: async ({ token, uid, tokenId, title, body, notificationId, appVersionCode, ttlSeconds }) => {
         const tok = await ensureToken();
         const raw = await sendFcmMessage(
           env,
@@ -1164,6 +1165,11 @@ async function runOccasionNotifications(env: Env, scheduledTime: number): Promis
           appVersionCode,
           ttlSeconds,
         );
+        if (raw === 'invalid' && uid && tokenId && !tokenId.startsWith('tok_')) {
+          await firestoreCommit(env, tok, [
+            { delete: firestoreDocumentName(env, `users/${uid}/fcmTokens/${tokenId}`) },
+          ]).catch(() => {});
+        }
         const mapped: FcmDeliveryOutcome =
           raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';
         return mapped;
@@ -1461,7 +1467,7 @@ export default {
             skippedCount++;
             continue;
           }
-          if (typeof t.appVersionCode === 'number' && t.appVersionCode >= relBody.versionCode) {
+          if (!isDeviceEligibleForUpdate(t.appVersionCode, relBody.versionCode)) {
             skippedCount++;
             continue;
           }
@@ -1470,8 +1476,16 @@ export default {
             versionCode: String(relBody.versionCode),
             versionName: relBody.versionName,
           }, t.appVersionCode);
-          if (outcome === 'sent') sentCount++;
-          else failedCount++;
+          if (outcome === 'sent') {
+            sentCount++;
+          } else {
+            if (outcome === 'invalid' && tokenId) {
+              await firestoreCommit(env, accessToken, [
+                { delete: firestoreDocumentName(env, `users/${u.id}/fcmTokens/${tokenId}`) },
+              ]).catch(() => {});
+            }
+            failedCount++;
+          }
         }
       }
 
@@ -1681,7 +1695,7 @@ export default {
             const tok = await ensureToken();
             const list = await firestoreListFcmTokens(env, tok, uid);
             return list.map((t, idx) => ({
-              tokenId: `tok_${idx}`,
+              tokenId: t.name.split('/').pop() || `tok_${idx}`,
               token: t.token,
               appVersionCode: t.appVersionCode,
             }));
@@ -1779,7 +1793,7 @@ export default {
               },
             ]);
           },
-          sendFcm: async ({ token, title, body, notificationId, appVersionCode, ttlSeconds }) => {
+          sendFcm: async ({ token, uid, tokenId, title, body, notificationId, appVersionCode, ttlSeconds }) => {
             const tok = await ensureToken();
             const simId = simIdFor(notificationId);
             const raw = await sendFcmMessage(
@@ -1792,6 +1806,11 @@ export default {
               appVersionCode,
               ttlSeconds ?? OCCASION_FCM_TTL_SECONDS,
             );
+            if (raw === 'invalid' && uid && tokenId && !tokenId.startsWith('tok_')) {
+              await firestoreCommit(env, tok, [
+                { delete: firestoreDocumentName(env, `users/${uid}/fcmTokens/${tokenId}`) },
+              ]).catch(() => {});
+            }
             const mapped: FcmDeliveryOutcome =
               raw === 'sent' ? 'sent' : raw === 'invalid' ? 'invalid' : 'ambiguous';
             return mapped;

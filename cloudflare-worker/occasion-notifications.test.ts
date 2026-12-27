@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import {
+  addDaysToIstDate,
   ANNUAL_OCCASION_DATES,
+  buildAdvanceOccasionNotificationId,
   buildOccasionNotificationId,
   calculateGoodFridayDate,
   getIstDateString,
@@ -12,6 +14,7 @@ import {
   AUTHORIZED_SIMULATION_UID,
   type EligibleUserRecord,
   type FcmDeliveryOutcome,
+  isDeviceEligibleForUpdate,
   isRecipientEligible,
   OCCASION_FCM_TTL_SECONDS,
   type OccasionSweepDeps,
@@ -106,10 +109,12 @@ function makeMockDeps(overrides?: Partial<OccasionSweepDeps>) {
 }
 
 async function run() {
-  await check('All 18 mandatory bilingual occasions exist with English & Tamil Unicode', () => {
-    assert.equal(OCCASION_TEMPLATES.length, 18);
+  await check('All 20 bilingual occasions exist with English & Tamil Unicode & 12 major advance configs', () => {
+    assert.equal(OCCASION_TEMPLATES.length, 20);
     const ids = new Set(OCCASION_TEMPLATES.map((t) => t.id));
-    assert.equal(ids.size, 18);
+    assert.equal(ids.size, 20);
+    const advanceEnabled = OCCASION_TEMPLATES.filter((t) => t.advanceGreetingEnabled);
+    assert.equal(advanceEnabled.length, 12);
     for (const t of OCCASION_TEMPLATES) {
       assert.ok(t.title.includes('|'), `Title must be bilingual: ${t.id}`);
       assert.ok(/[\u0B80-\u0BFF]/.test(t.title), `Title must contain Tamil Unicode: ${t.id}`);
@@ -335,7 +340,7 @@ async function run() {
       assert.equal(resolveOccasionsForDate(`${yr}-10-02`).confirmed[0].id, 'gandhi_jayanti');
       assert.equal(resolveOccasionsForDate(`${yr}-12-25`).confirmed[0].id, 'christmas');
       const unresolved = getUnresolvedAnnualOccasionsForYear(yr);
-      assert.equal(unresolved.length, 10);
+      assert.equal(unresolved.length, 12);
     }
     // 2027 has 4 provisional lunar observances unresolved
     const unresolved2027 = getUnresolvedAnnualOccasionsForYear(2027).sort();
@@ -350,20 +355,27 @@ async function run() {
     assert.equal(resolveOccasionsForDate('2028-04-14').confirmed[0].id, 'good_friday');
   });
 
-  await check('Full 365-day 2027 simulation at 08:00 AM IST verifies all 18 occasions & zero reads on normal days', async () => {
+  await check('Full 365-day 2027 simulation at 08:00 AM IST verifies all 20 occasions & advance greetings', async () => {
     const m = makeMockDeps();
-    const sentOccasionIds: string[] = [];
-    const skippedOccasionIds: string[] = [];
+    const festivalDayIds: string[] = [];
+    const advanceIds: string[] = [];
+    const skippedIds: string[] = [];
     const startUtc = Date.UTC(2027, 0, 1, 2, 30, 0);
     for (let day = 0; day < 365; day++) {
       const ts = startUtc + day * 86400 * 1000;
       const res = await runOccasionNotificationSweep({ scheduledTimeMs: ts, deps: m.deps });
-      sentOccasionIds.push(...res.matchedConfirmed.map((id) => id.replace(/^occasion_/, '').replace(/_\d{4}-\d{2}-\d{2}$/, '')));
-      skippedOccasionIds.push(...res.skippedProvisional.map((s) => s.notificationId.replace(/^occasion_/, '').replace(/_\d{4}-\d{2}-\d{2}$/, '')));
+      for (const id of res.matchedConfirmed) {
+        if (id.includes('_advance_')) advanceIds.push(id);
+        else festivalDayIds.push(id.replace(/^occasion_/, '').replace(/_\d{4}-\d{2}-\d{2}$/, ''));
+      }
+      skippedIds.push(...res.skippedProvisional.map((s) => s.notificationId));
     }
-    assert.equal(sentOccasionIds.length, 14, '14 confirmed occasions in 2027');
-    assert.deepEqual(skippedOccasionIds.sort(), ['bakrid', 'milad_un_nabi', 'muharram', 'ramzan']);
-    assert.equal(m.claimed.size, 14);
+    assert.equal(festivalDayIds.length, 16, '16 confirmed festival-day occasions in 2027');
+    // 9 confirmed major festivals in 2027 (New Year 2027 advance is Dec 29 2026) + Dec 29 2027 advance for Jan 1 2028 = 10
+    assert.equal(advanceIds.length, 10, '10 confirmed 3-day advance greetings in 2027');
+    // 4 provisional festival days + 2 provisional advance greetings (ramzan & bakrid) = 6 skipped
+    assert.equal(skippedIds.length, 6);
+    assert.equal(m.claimed.size, 26);
   });
 
   await check('December 1st logs next-year unresolved annual occasions with zero Firestore reads & handles zero eligible recipients', async () => {
@@ -374,7 +386,7 @@ async function run() {
       deps: m.deps,
     });
     assert.equal(dec1.matchedConfirmed.length, 0);
-    assert.equal(dec1.unresolvedNextYearOccasions?.length, 10);
+    assert.equal(dec1.unresolvedNextYearOccasions?.length, 12);
     assert.equal(m.getReads(), 0);
 
     const jan1 = await runOccasionNotificationSweep({
@@ -384,6 +396,40 @@ async function run() {
     assert.equal(jan1.deliveries[0].eligibleUserCount, 0);
     assert.equal(jan1.deliveries[0].uniqueTokenCount, 0);
     assert.equal(m.sentTokens.length, 0);
+  });
+
+  await check('Three-day advance greetings handle year boundary, minor filtering, provisional skip, and ID isolation', () => {
+    assert.equal(addDaysToIstDate('2026-12-29', 3), '2027-01-01');
+    const dec29 = resolveOccasionsForDate('2026-12-29');
+    assert.equal(dec29.confirmed.length, 1);
+    const advNy = dec29.confirmed[0];
+    assert.equal(advNy.isAdvanceGreeting, true);
+    assert.equal(advNy.notificationId, 'occasion_new_year_2027-01-01_advance_3d');
+    assert.ok(advNy.title.includes('3 Days Until New Year'));
+    assert.ok(advNy.message.includes('2027'));
+
+    // Minor occasion (Republic Day Jan 26) must NOT send advance greeting on Jan 23
+    assert.equal(resolveOccasionsForDate('2027-01-23').confirmed.length, 0);
+
+    // Provisional lunar festival (Ramzan 2027-03-10) must skip advance greeting on 2027-03-07
+    const mar7 = resolveOccasionsForDate('2027-03-07');
+    assert.equal(mar7.confirmed.length, 0);
+    assert.equal(mar7.provisional.length, 1);
+    assert.equal(mar7.provisional[0].notificationId, 'occasion_ramzan_2027-03-10_advance_3d');
+
+    // Separate IDs ensure advance does not block festival day
+    assert.notEqual(
+      buildAdvanceOccasionNotificationId('new_year', '2027-01-01', 3),
+      buildOccasionNotificationId('new_year', '2027-01-01'),
+    );
+  });
+
+  await check('Update versionCode eligibility targets Build <=14 and missing metadata, skips Build 15 and >=16', () => {
+    assert.equal(isDeviceEligibleForUpdate(undefined, 15), true);
+    assert.equal(isDeviceEligibleForUpdate(13, 15), true);
+    assert.equal(isDeviceEligibleForUpdate(14, 15), true);
+    assert.equal(isDeviceEligibleForUpdate(15, 15), false);
+    assert.equal(isDeviceEligibleForUpdate(16, 15), false);
   });
 
   await check('Occasion simulation enforces dryRun default, single authorized UID, and production disable guard', async () => {

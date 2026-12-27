@@ -18,6 +18,11 @@ export interface OccasionTemplate {
   dateType: 'fixed' | 'annual';
   fixedMonthDay?: string; // MM-DD (evaluated in Asia/Kolkata)
   sourceNote: string;
+  advanceGreetingEnabled?: boolean;
+  advanceDays?: number;
+  advanceTitleTemplate?: string;
+  advanceMessageTemplate?: string;
+  festivalGroupId?: string;
 }
 
 export interface AnnualOccasionDate {
@@ -30,10 +35,12 @@ export interface AnnualOccasionDate {
 
 export interface ResolvedOccasion extends OccasionTemplate {
   date: string; // YYYY-MM-DD (Asia/Kolkata)
-  notificationId: string; // occasion_<id>_<YYYY-MM-DD>
+  notificationId: string; // occasion_<id>_<YYYY-MM-DD> or ..._advance_3d
   confirmationStatus: OccasionConfirmationStatus;
   source: string;
   note?: string;
+  isAdvanceGreeting?: boolean;
+  targetFestivalDate?: string;
 }
 
 export const OCCASION_TEMPLATES: OccasionTemplate[] = [
@@ -47,6 +54,11 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
     dateType: 'fixed',
     fixedMonthDay: '01-01',
     sourceNote: 'Fixed Gregorian calendar date (January 1).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🎉 {days} Days Until New Year! | புத்தாண்டுக்கு இன்னும் {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'A fresh beginning is just around the corner! Get ready to make {year} a year of happiness, success, good health and brighter moments.\nபுதிய தொடக்கம் நெருங்குகிறது! மகிழ்ச்சி, வெற்றி மற்றும் நல்ல ஆரோக்கியம் நிறைந்த புத்தாண்டை வரவேற்கத் தயாராகுங்கள்.\n— Krishna Eye Care',
   },
   {
     id: 'pongal',
@@ -57,6 +69,12 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'May this harvest festival bring happiness and prosperity to your family.\nஉங்கள் குடும்பத்தில் மகிழ்ச்சியும் வளமும் பொங்க இனிய பொங்கல் வாழ்த்துகள்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'Official Tamil Nadu Government public holiday notification (Thai Pongal).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    festivalGroupId: 'pongal_harvest',
+    advanceTitleTemplate: '🌾 Pongal Is Just {days} Days Away! | பொங்கலுக்கு இன்னும் {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Get ready to celebrate the joy of harvest, gratitude and togetherness. May this Pongal bring happiness and prosperity to you and your family.\nஅறுவடைத் திருநாளை மகிழ்ச்சியுடன் வரவேற்போம்! உங்கள் குடும்பத்தில் மகிழ்ச்சியும் வளமும் பெருகட்டும்.\n— Krishna Eye Care',
   },
   {
     id: 'republic_day',
@@ -89,6 +107,11 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'Wishing you and your family peace, happiness and blessings.\nஉங்களுக்கும் உங்கள் குடும்பத்தினருக்கும் அமைதியும் மகிழ்ச்சியும் நிறைந்த ரம்ஜான் வாழ்த்துகள்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'India / Tamil Nadu crescent moon-sighting announcement required.',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🌙 Eid al-Fitr Is {days} Days Away! | ரம்ஜான் பண்டிகைக்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'As Ramadan draws to a close, may the upcoming Eid al-Fitr {year} bring peace, gratitude and joyful moments with your loved ones.\nரம்ஜான் திருநாள் நெருங்குகிறது! அன்பும் அமைதியும் மகிழ்ச்சியும் நிறைந்த ஈத் பெருநாளை வரவேற்கத் தயாராகுங்கள்.\n— Krishna Eye Care',
   },
   {
     id: 'good_friday',
@@ -109,6 +132,11 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'May this new year bring peace, happiness and prosperity.\nஇந்தப் புத்தாண்டு அமைதி, மகிழ்ச்சி மற்றும் வளத்தைக் கொண்டு வரட்டும்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'Official Tamil Nadu Government public holiday notification (Puthandu).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🌸 {days} Days Until Tamil New Year! | தமிழ் புத்தாண்டுக்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Puthandu {year} is almost here! Get ready to welcome a year of renewed hope, harmony and bright beginnings with your family.\nதமிழ் புத்தாண்டு நெருங்குகிறது! புதிய நம்பிக்கையும் ஒற்றுமையும் வளமும் நிறைந்த ஆண்டை மகிழ்ச்சியுடன் வரவேற்போம்.\n— Krishna Eye Care',
   },
   {
     id: 'may_day',
@@ -130,6 +158,11 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'May this occasion bring peace, kindness and blessings to everyone.\nஇந்த இனிய நாள் அனைவருக்கும் அமைதியையும் அன்பையும் நன்மைகளையும் அளிக்கட்டும்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'India / Tamil Nadu crescent moon-sighting announcement required.',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🌙 Bakrid Is {days} Days Away! | பக்ரீத் பண்டிகைக்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Eid al-Adha {year} is approaching! May the spirit of kindness, generosity and togetherness fill your upcoming celebrations.\nபக்ரீத் திருநாள் நெருங்குகிறது! கருணையும் அன்பும் அமைதியும் நிறைந்த நன்னாளை வரவேற்போம்.\n— Krishna Eye Care',
   },
   {
     id: 'muharram',
@@ -163,6 +196,21 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
     sourceNote: 'India / Tamil Nadu crescent moon-sighting announcement required.',
   },
   {
+    id: 'krishna_jayanthi',
+    name: 'Krishna Jayanthi',
+    tone: 'celebratory',
+    title: 'Happy Krishna Jayanthi! | இனிய கிருஷ்ண ஜெயந்தி வாழ்த்துகள்!',
+    message:
+      'May the blessings of Lord Krishna bring joy, wisdom and harmony to your home.\nகண்ணனின் அருள் உங்கள் இல்லத்தில் மகிழ்ச்சி, ஞானம் மற்றும் ஒற்றுமையைக் கொண்டு வரட்டும்.\n— Krishna Eye Care',
+    dateType: 'annual',
+    sourceNote: 'Tamil Nadu / Indian Panchangam observance (Gokulashtami).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🦚 {days} Days Until Krishna Jayanthi! | கிருஷ்ண ஜெயந்திக்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Krishna Jayanthi {year} is just around the corner! Get ready to celebrate devotion, joy and festive traditions with your family.\nகிருஷ்ண ஜெயந்தி நெருங்குகிறது! பக்தியும் மகிழ்ச்சியும் நிறைந்த திருநாளைக் குடும்பத்துடன் கொண்டாடத் தயாராகுங்கள்.\n— Krishna Eye Care',
+  },
+  {
     id: 'vinayagar_chaturthi',
     name: 'Vinayagar Chaturthi',
     tone: 'celebratory',
@@ -171,6 +219,11 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'Wishing you happiness, wisdom and success in all your endeavours.\nஉங்கள் முயற்சிகள் அனைத்திலும் மகிழ்ச்சியும் அறிவும் வெற்றியும் கிடைக்க வாழ்த்துகள்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'Official Tamil Nadu Government public holiday notification.',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🐘 {days} Days Until Vinayagar Chaturthi! | விநாயகர் சதுர்த்திக்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Vinayagar Chaturthi {year} is almost here! May the upcoming celebration bring auspicious beginnings, wisdom and positivity to your home.\nவிநாயகர் சதுர்த்தி நெருங்குகிறது! புதிய தொடக்கங்களும் நல்வாழ்வும் மகிழ்ச்சியும் உங்கள் இல்லத்தில் பெருகட்டும்.\n— Krishna Eye Care',
   },
   {
     id: 'onam',
@@ -181,6 +234,11 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'May Onam bring happiness, harmony and prosperity to your home.\nஓணம் பண்டிகை உங்கள் இல்லத்தில் மகிழ்ச்சியையும் ஒற்றுமையையும் வளத்தையும் கொண்டு வரட்டும்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'Thiruvonam observance date (regional Kerala / South India calendar).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🌼 Onam Is Just {days} Days Away! | ஓணம் பண்டிகைக்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Thiruvonam {year} is nearly here! Get ready for colourful pookkalam, warm feasts and joyful moments with your loved ones.\nஓணம் திருநாள் நெருங்குகிறது! அன்பும் ஒற்றுமையும் மகிழ்ச்சியும் நிறைந்த கொண்டாட்டத்திற்குத் தயாராகுங்கள்.\n— Krishna Eye Care',
   },
   {
     id: 'gandhi_jayanti',
@@ -202,6 +260,12 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'May your work and efforts bring continued success and prosperity.\nஉங்கள் தொழிலும் முயற்சிகளும் தொடர்ந்து வெற்றியையும் வளத்தையும் தரட்டும்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'Official Tamil Nadu Government public holiday notification.',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    festivalGroupId: 'navaratri_pooja',
+    advanceTitleTemplate: '🙏 {days} Days Until Ayudha Pooja! | ஆயுத பூஜைக்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Ayudha Pooja {year} is just days away! Get ready to honour your craft, celebrate gratitude and welcome continued success.\nஆயுத பூஜை நெருங்குகிறது! நன்றியுணர்வுடனும் மகிழ்ச்சியுடனும் நமது உழைப்பையும் வெற்றியையும் கொண்டாடுவோம்.\n— Krishna Eye Care',
   },
   {
     id: 'diwali',
@@ -212,6 +276,26 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
       'May the festival of lights fill your life with happiness and prosperity.\nதீப ஒளி உங்கள் வாழ்வில் மகிழ்ச்சியையும் வளத்தையும் நிரப்பட்டும்.\n— Krishna Eye Care',
     dateType: 'annual',
     sourceNote: 'Official Tamil Nadu Government public holiday notification (Deepavali).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🪔 {days} Days Until Deepavali! | தீபாவளிக்கு இன்னும் {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'The Festival of Lights is almost here! Get ready to celebrate brighter moments, happiness and beautiful memories with your loved ones.\nஒளியின் திருநாள் நெருங்குகிறது! உங்கள் அன்புக்குரியவர்களுடன் மகிழ்ச்சியான தருணங்களைக் கொண்டாடத் தயாராகுங்கள்.\n— Krishna Eye Care',
+  },
+  {
+    id: 'karthigai_deepam',
+    name: 'Karthigai Deepam',
+    tone: 'celebratory',
+    title: 'Happy Karthigai Deepam! | இனிய கார்த்திகை தீபம் வாழ்த்துகள்!',
+    message:
+      'May the sacred lamps of Karthigai Deepam illuminate your home with peace and prosperity.\nகார்த்திகை தீப ஒளி உங்கள் இல்லத்தில் அமைதியையும் வளத்தையும் மகிழ்ச்சியையும் ஏற்றட்டும்.\n— Krishna Eye Care',
+    dateType: 'annual',
+    sourceNote: 'Tamil Nadu Karthigai Deepam observance (Tiruvannamalai Mahadeepam).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🪔 {days} Days Until Karthigai Deepam! | கார்த்திகை தீபத்திற்கு {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'Karthigai Deepam {year} is almost here! Get ready to light up your home with warmth, serenity and festive joy.\nகார்த்திகை தீபத் திருநாள் நெருங்குகிறது! உங்கள் இல்லத்தை ஒளியாலும் மகிழ்ச்சியாலும் அலங்கரிக்கத் தயாராகுங்கள்.\n— Krishna Eye Care',
   },
   {
     id: 'christmas',
@@ -223,6 +307,11 @@ export const OCCASION_TEMPLATES: OccasionTemplate[] = [
     dateType: 'fixed',
     fixedMonthDay: '12-25',
     sourceNote: 'Fixed Gregorian calendar date (December 25).',
+    advanceGreetingEnabled: true,
+    advanceDays: 3,
+    advanceTitleTemplate: '🎄 Christmas Is Just {days} Days Away! | கிறிஸ்துமஸுக்கு இன்னும் {days} நாட்கள்!',
+    advanceMessageTemplate:
+      'The festive season is almost here! May the upcoming Christmas bring peace, happiness and wonderful moments to you and your family.\nகிறிஸ்துமஸ் பண்டிகை நெருங்குகிறது! உங்கள் குடும்பத்தில் அமைதியும் மகிழ்ச்சியும் நிறைந்திருக்கட்டும்.\n— Krishna Eye Care',
   },
 ];
 
@@ -282,6 +371,12 @@ export const ANNUAL_OCCASION_DATES: Record<number, AnnualOccasionDate[]> = {
       note: 'Subject to regional moon sighting. Coincides with Independence Day (separate notification if confirmed).',
     },
     {
+      occasionId: 'krishna_jayanthi',
+      date: '2027-08-25',
+      confirmationStatus: 'confirmed',
+      source: 'Tamil Nadu / Indian Panchangam 2027 (Gokulashtami — Wednesday, 25 Aug 2027).',
+    },
+    {
       occasionId: 'vinayagar_chaturthi',
       date: '2027-09-04',
       confirmationStatus: 'confirmed',
@@ -304,6 +399,12 @@ export const ANNUAL_OCCASION_DATES: Record<number, AnnualOccasionDate[]> = {
       date: '2027-10-28',
       confirmationStatus: 'confirmed',
       source: 'Tamil Nadu Govt Public Holidays 2027 — G.O. (Ms.) No. 613',
+    },
+    {
+      occasionId: 'karthigai_deepam',
+      date: '2027-12-12',
+      confirmationStatus: 'confirmed',
+      source: 'Tamil Nadu Panchangam 2027 (Karthigai Deepam — Sunday, 12 Dec 2027).',
     },
   ],
 };
@@ -355,14 +456,30 @@ export function buildOccasionNotificationId(occasionId: string, istDate: string)
   return `occasion_${occasionId}_${istDate}`;
 }
 
+export function buildAdvanceOccasionNotificationId(
+  occasionId: string,
+  targetFestivalDate: string,
+  advanceDays: number,
+): string {
+  return `occasion_${occasionId}_${targetFestivalDate}_advance_${advanceDays}d`;
+}
+
 /**
- * Returns all occasions matching the given IST date (YYYY-MM-DD), separated into
- * `confirmed` (safe to send) and `provisional` (logged & safely skipped).
- * Never reuses a previous year's changing festival dates.
+ * Adds a signed number of calendar days to an IST YYYY-MM-DD date using pure UTC date math.
  */
-export function resolveOccasionsForDate(
+export function addDaysToIstDate(istDate: string, days: number): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(istDate);
+  if (!match) return istDate;
+  const d = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + days));
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+function resolveDayOnlyOccasions(
   istDate: string,
-  annualMap: Record<number, AnnualOccasionDate[]> = ANNUAL_OCCASION_DATES,
+  annualMap: Record<number, AnnualOccasionDate[]>,
 ): { confirmed: ResolvedOccasion[]; provisional: ResolvedOccasion[] } {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(istDate);
   if (!match) {
@@ -420,6 +537,69 @@ export function resolveOccasionsForDate(
         notificationId: buildOccasionNotificationId(gfTmpl.id, istDate),
         confirmationStatus: 'confirmed',
         source: 'Gregorian Easter computus calculation (Easter Sunday minus 2 days)',
+      });
+    }
+  }
+
+  return { confirmed, provisional };
+}
+
+/**
+ * Returns all festival-day occasions and 3-day advance greetings matching `istDate` (YYYY-MM-DD),
+ * separated into `confirmed` (safe to send) and `provisional` (logged & safely skipped).
+ */
+export function resolveOccasionsForDate(
+  istDate: string,
+  annualMap: Record<number, AnnualOccasionDate[]> = ANNUAL_OCCASION_DATES,
+): { confirmed: ResolvedOccasion[]; provisional: ResolvedOccasion[] } {
+  const { confirmed, provisional } = resolveDayOnlyOccasions(istDate, annualMap);
+
+  const seenAdvanceGroups = new Set<string>();
+  for (const tmpl of OCCASION_TEMPLATES) {
+    if (!tmpl.advanceGreetingEnabled || !tmpl.advanceTitleTemplate || !tmpl.advanceMessageTemplate) {
+      continue;
+    }
+    const days = tmpl.advanceDays ?? 3;
+    const targetDate = addDaysToIstDate(istDate, days);
+    const targetYear = Number(targetDate.slice(0, 4));
+    const targetResolved = resolveDayOnlyOccasions(targetDate, annualMap);
+
+    const matchedConfirmed = targetResolved.confirmed.find((o) => o.id === tmpl.id);
+    if (matchedConfirmed) {
+      const groupKey = tmpl.festivalGroupId ?? tmpl.id;
+      if (seenAdvanceGroups.has(groupKey)) continue;
+      seenAdvanceGroups.add(groupKey);
+
+      const title = tmpl.advanceTitleTemplate
+        .replace(/\{year\}/g, String(targetYear))
+        .replace(/\{days\}/g, String(days));
+      const message = tmpl.advanceMessageTemplate
+        .replace(/\{year\}/g, String(targetYear))
+        .replace(/\{days\}/g, String(days));
+
+      confirmed.push({
+        ...tmpl,
+        title,
+        message,
+        date: istDate,
+        targetFestivalDate: targetDate,
+        isAdvanceGreeting: true,
+        notificationId: buildAdvanceOccasionNotificationId(tmpl.id, targetDate, days),
+        confirmationStatus: 'confirmed',
+        source: matchedConfirmed.source,
+        note: matchedConfirmed.note,
+      });
+      continue;
+    }
+
+    const matchedProvisional = targetResolved.provisional.find((o) => o.id === tmpl.id);
+    if (matchedProvisional) {
+      provisional.push({
+        ...matchedProvisional,
+        date: istDate,
+        targetFestivalDate: targetDate,
+        isAdvanceGreeting: true,
+        notificationId: buildAdvanceOccasionNotificationId(tmpl.id, targetDate, days),
       });
     }
   }
