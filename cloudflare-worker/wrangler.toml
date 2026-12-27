@@ -6,7 +6,7 @@ compatibility_date = "2025-01-01"
 FIREBASE_PROJECT_ID = "lenschoose"
 FIREBASE_DATABASE_ID = "(default)"
 REGISTRATION_RECOVERY_START_AT = "2026-12-11T00:00:00.000Z"
-ALLOW_LIVE_OCCASION_SIMULATION = "true"
+ALLOW_LIVE_OCCASION_SIMULATION = "false"
 
 # Hourly staff registration recovery + daily 08:00 AM IST (02:30 UTC) occasion scheduler.
 # Both triggers run >= 1 hour apart and receive Cloudflare Free Cron scheduled CPU allowance.
