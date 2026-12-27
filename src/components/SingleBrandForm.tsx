@@ -1,4 +1,4 @@
-import { AlertTriangle, Calculator, Plus, RotateCcw } from 'lucide-react';
+import { AlertTriangle, Calculator, ChevronDown, Plus, RotateCcw } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import {
   type Brand,
@@ -347,49 +347,73 @@ export function SingleBrandForm({
                             </span>
                           ) : (
                             <>
-                              <select
-                                aria-label={`${cat.title} variation`}
-                                value={selectValue}
-                                onChange={(e) => handleSelectCoatingVariation(cat.id, e.target.value)}
-                                className={`flex-1 min-w-[180px] h-10 px-3 rounded-lg border bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${
-                                  !selectedVar && !isManualSelected
-                                    ? 'border-amber-500'
-                                    : 'border-[var(--lc-border-strong)]'
-                                }`}
-                              >
-                                <option value="">Select Variation</option>
-                                {applicable.map((v) => (
-                                  <option key={v.id} value={v.id}>
-                                    {v.title} — {formatCurrency(getVariationPriceForBrand(v, column.brandId))}
-                                  </option>
-                                ))}
-                                {manualAllowed && (
-                                  <option value={MANUAL_VARIATION_ID}>Manual Price Entry</option>
-                                )}
-                              </select>
                               {isManualSelected ? (
-                                <div className="relative flex items-center w-full sm:w-44">
-                                  <span className="absolute left-3 text-sm font-semibold text-[var(--lc-text-muted)] pointer-events-none">
+                                <div className="flex-1 min-w-[180px] flex items-center h-10 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] focus-within:ring-2 focus-within:ring-[var(--lc-accent)]">
+                                  <span className="pl-3 text-sm font-semibold text-[var(--lc-text-muted)] shrink-0 select-none">
                                     ₹
                                   </span>
                                   <input
                                     type="text"
                                     inputMode="decimal"
+                                    autoFocus
                                     aria-label={`${cat.title} manual price`}
                                     placeholder="0"
                                     value={sel?.manualAmount ?? ''}
                                     onChange={(e) => handleManualCoatingAmount(cat.id, e.target.value)}
-                                    className="w-full h-10 pl-7 pr-3 rounded-lg border border-[var(--lc-border-strong)] bg-[var(--lc-input)] text-sm font-mono-tabular text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)]"
+                                    className="flex-1 min-w-0 h-full pl-1.5 pr-2 bg-transparent border-0 text-sm font-mono-tabular text-[var(--lc-text)] focus:outline-none"
                                   />
+                                  <div className="relative w-9 h-full flex items-center justify-center shrink-0 border-l border-[var(--lc-border)]">
+                                    <ChevronDown className="w-4 h-4 text-[var(--lc-text-muted)] pointer-events-none" />
+                                    <select
+                                      aria-label={`${cat.title} variation`}
+                                      value={selectValue}
+                                      onChange={(e) => handleSelectCoatingVariation(cat.id, e.target.value)}
+                                      className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                                    >
+                                      <option value="">Select Variation</option>
+                                      {applicable.map((v) => (
+                                        <option key={v.id} value={v.id}>
+                                          {v.title} — {formatCurrency(getVariationPriceForBrand(v, column.brandId))}
+                                        </option>
+                                      ))}
+                                      {manualAllowed && (
+                                        <option value={MANUAL_VARIATION_ID}>Manual Price Entry</option>
+                                      )}
+                                    </select>
+                                  </div>
                                 </div>
-                              ) : appliedPrice !== null ? (
-                                <span className="font-mono-tabular text-sm font-bold text-[var(--lc-accent-text)]">
-                                  {formatCurrency(appliedPrice)}
-                                </span>
                               ) : (
-                                <span className="text-xs font-medium text-amber-600 dark:text-amber-300">
-                                  Selection required
-                                </span>
+                                <>
+                                  <select
+                                    aria-label={`${cat.title} variation`}
+                                    value={selectValue}
+                                    onChange={(e) => handleSelectCoatingVariation(cat.id, e.target.value)}
+                                    className={`flex-1 min-w-[180px] h-10 px-3 rounded-lg border bg-[var(--lc-input)] text-sm text-[var(--lc-text)] focus:outline-none focus:ring-2 focus:ring-[var(--lc-accent)] ${
+                                      !selectedVar
+                                        ? 'border-amber-500'
+                                        : 'border-[var(--lc-border-strong)]'
+                                    }`}
+                                  >
+                                    <option value="">Select Variation</option>
+                                    {applicable.map((v) => (
+                                      <option key={v.id} value={v.id}>
+                                        {v.title} — {formatCurrency(getVariationPriceForBrand(v, column.brandId))}
+                                      </option>
+                                    ))}
+                                    {manualAllowed && (
+                                      <option value={MANUAL_VARIATION_ID}>Manual Price Entry</option>
+                                    )}
+                                  </select>
+                                  {appliedPrice !== null ? (
+                                    <span className="font-mono-tabular text-sm font-bold text-[var(--lc-accent-text)]">
+                                      {formatCurrency(appliedPrice)}
+                                    </span>
+                                  ) : (
+                                    <span className="text-xs font-medium text-amber-600 dark:text-amber-300">
+                                      Selection required
+                                    </span>
+                                  )}
+                                </>
                               )}
                             </>
                           )}

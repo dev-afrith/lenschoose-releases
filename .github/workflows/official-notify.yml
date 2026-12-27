@@ -1,0 +1,98 @@
+name: Official Notification Dispatch
+
+on:
+  workflow_dispatch:
+    inputs:
+      title:
+        description: Notification title
+        required: true
+        type: string
+      message:
+        description: Notification message body
+        required: true
+        type: string
+      recipient_uids:
+        description: Optional comma-separated Firebase UIDs (leave blank to send to all approved staff and admins)
+        required: false
+        default: ""
+        type: string
+      notification_id:
+        description: Optional idempotency notification ID
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  send-official-notification:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Send official LensChoose notification
+        env:
+          FCM_WORKER_URL: ${{ secrets.FCM_WORKER_URL }}
+          RELEASE_TRIGGER_SECRET: ${{ secrets.RELEASE_TRIGGER_SECRET }}
+          INPUT_TITLE: ${{ inputs.title }}
+          INPUT_MESSAGE: ${{ inputs.message }}
+          INPUT_RECIPIENT_UIDS: ${{ inputs.recipient_uids }}
+          INPUT_NOTIFICATION_ID: ${{ inputs.notification_id }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${FCM_WORKER_URL}" ] || [ -z "${RELEASE_TRIGGER_SECRET}" ]; then
+            echo "::error::Required secrets FCM_WORKER_URL or RELEASE_TRIGGER_SECRET are missing."
+            exit 1
+          fi
+
+          PAYLOAD=$(node -e '
+            const title = (process.env.INPUT_TITLE || "").trim();
+            const message = (process.env.INPUT_MESSAGE || "").trim();
+            const rawUids = (process.env.INPUT_RECIPIENT_UIDS || "").trim();
+            const notificationId = (process.env.INPUT_NOTIFICATION_ID || "").trim();
+
+            if (!title) throw new Error("title is required");
+            if (!message) throw new Error("message is required");
+
+            const recipientUids = rawUids
+              ? rawUids.split(",").map((s) => s.trim()).filter(Boolean)
+              : [];
+
+            const body = {
+              title,
+              message,
+              targetType: recipientUids.length > 0 ? "selected" : "all",
+              ...(recipientUids.length > 0 ? { recipientUids } : {}),
+              ...(notificationId ? { notificationId } : {}),
+            };
+            process.stdout.write(JSON.stringify(body));
+          ')
+
+          RESPONSE_FILE=$(mktemp)
+          HTTP_CODE=$(curl -sS -o "${RESPONSE_FILE}" -w "%{http_code}" \
+            -X POST "${FCM_WORKER_URL%/}/official-notify" \
+            -H "Authorization: Bearer ${RELEASE_TRIGGER_SECRET}" \
+            -H "Content-Type: application/json" \
+            -d "${PAYLOAD}")
+
+          echo "HTTP_STATUS=${HTTP_CODE}"
+          cat "${RESPONSE_FILE}"
+          echo ""
+
+          if [ "${HTTP_CODE}" -lt 200 ] || [ "${HTTP_CODE}" -ge 300 ]; then
+            echo "::error::Notification endpoint returned HTTP ${HTTP_CODE}"
+            exit 1
+          fi
+
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            if (!data.ok) {
+              throw new Error("Worker returned ok=false");
+            }
+            console.log("Delivery Summary:", JSON.stringify({
+              notificationId: data.notificationId,
+              recipientCount: data.recipientCount,
+              uniqueTokenCount: data.uniqueTokenCount,
+              sentCount: data.sentCount,
+              failedCount: data.failedCount
+            }));
+          ' "${RESPONSE_FILE}"
