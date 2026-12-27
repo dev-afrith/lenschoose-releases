@@ -153,45 +153,115 @@ export function SingleBrandResultView({
         </button>
 
         {detailsOpen && (
-          <div className="px-4 pb-4 pt-2 border-t border-[var(--lc-border)] space-y-2 text-xs">
-            {brand.description && (
-              <p className="text-[var(--lc-text-subtle)] pb-1">{brand.description}</p>
-            )}
-            <div className="flex items-center justify-between py-1 border-b border-[var(--lc-border)]">
-              <span className="text-[var(--lc-text-muted)]">Base Lens Cost</span>
-              <span className="font-mono-tabular font-semibold text-[var(--lc-text)]">
-                {formatCurrency(costs.baseCost)}
-              </span>
-            </div>
-            {costs.appliedCoatings.map((item) => (
-              <div
-                key={`${item.categoryId}-${item.variationId ?? 'manual'}`}
-                className="flex items-center justify-between gap-2 py-1 border-b border-[var(--lc-border)]"
-              >
-                <span className="text-[var(--lc-text-muted)]">
-                  {item.categoryTitle}
-                  {item.variationTitle && !item.isManualLegacy ? ` — ${item.variationTitle}` : ''}
-                  {item.isManualLegacy && (
-                    <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-[var(--lc-surface-alt)] border border-[var(--lc-border)] text-[10px] font-medium text-[var(--lc-text-subtle)]">
-                      Manual Price
-                    </span>
-                  )}
-                </span>
-                <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
-                  {item.price === 0 ? '₹0 (Included)' : formatCurrency(item.price)}
-                </span>
-              </div>
-            ))}
-            {costs.others > 0 && (
-              <div className="flex items-center justify-between py-1 border-b border-[var(--lc-border)]">
-                <span className="text-[var(--lc-text-muted)]">Additional Charges (OTHERS)</span>
-                <span className="font-mono-tabular font-semibold text-[var(--lc-text)]">
-                  {formatCurrency(costs.others)}
-                </span>
-              </div>
-            )}
+          <div className="p-3 sm:p-4 border-t border-[var(--lc-border)]">
+            <DetailedBrandBreakdownCard
+              brandName={brand.name}
+              brandDescription={brand.description}
+              costs={costs}
+            />
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+interface DetailedBrandBreakdownCardProps {
+  brandName: string;
+  brandDescription?: string;
+  costs: ComputedBrandCosts;
+}
+
+/**
+ * Compact vertical breakdown card for a single brand inside the expandable
+ * Detailed Lens Breakdown section.
+ */
+function DetailedBrandBreakdownCard({
+  brandName,
+  brandDescription,
+  costs,
+}: DetailedBrandBreakdownCardProps) {
+  return (
+    <div className="rounded-xl border border-[var(--lc-border)] bg-[var(--lc-surface)] overflow-hidden">
+      <div className="px-3.5 py-3 border-b border-[var(--lc-border)]">
+        <h4 className="font-display text-sm font-bold text-[var(--lc-text)] break-words">
+          {brandName}
+        </h4>
+        {brandDescription && (
+          <p className="mt-0.5 text-xs text-[var(--lc-text-muted)] leading-relaxed break-words">
+            {brandDescription}
+          </p>
+        )}
+      </div>
+
+      <div className="px-3.5 py-2.5 space-y-2 text-xs">
+        <div className="flex items-baseline justify-between gap-3">
+          <span className="text-[var(--lc-text-muted)] min-w-0 break-words">Base Lens Cost</span>
+          <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
+            {formatCurrency(costs.baseCost)}
+          </span>
+        </div>
+
+        {costs.appliedCoatings.map((item) => (
+          <div
+            key={`${item.categoryId}-${item.variationId ?? 'manual'}`}
+            className="flex items-baseline justify-between gap-3"
+          >
+            <span className="text-[var(--lc-text-muted)] min-w-0 break-words">
+              {item.categoryTitle}
+              {item.variationTitle && !item.isManualLegacy ? ` — ${item.variationTitle}` : ''}
+              {item.isManualLegacy && (
+                <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-[var(--lc-surface-alt)] border border-[var(--lc-border)] text-[10px] font-medium text-[var(--lc-text-subtle)] align-middle">
+                  Manual Price
+                </span>
+              )}
+            </span>
+            <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
+              {item.price === 0 ? '₹0 (Included)' : formatCurrency(item.price)}
+            </span>
+          </div>
+        ))}
+
+        {costs.others > 0 && (
+          <div className="flex items-baseline justify-between gap-3">
+            <span className="text-[var(--lc-text-muted)] min-w-0 break-words">
+              Additional Charges (OTHERS)
+            </span>
+            <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
+              {formatCurrency(costs.others)}
+            </span>
+          </div>
+        )}
+
+        <div className="pt-2 border-t border-[var(--lc-border)] space-y-1.5">
+          <div className="flex items-baseline justify-between gap-3">
+            <span className="text-[var(--lc-text-muted)]">Total Lens Cost</span>
+            <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
+              {formatCurrency(costs.lensCost)}
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-3">
+            <span className="text-[var(--lc-text-muted)]">Frame Cost</span>
+            <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
+              {formatCurrency(costs.frameCost)}
+            </span>
+          </div>
+          <div className="flex items-baseline justify-between gap-3">
+            <span className="text-[var(--lc-text-muted)]">Discount</span>
+            <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
+              {costs.discountAmount > 0 ? `−${formatCurrency(costs.discountAmount)}` : '₹0'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="px-3.5 py-2.5 bg-[var(--lc-surface-alt)] border-t border-[var(--lc-border)] flex items-baseline justify-between gap-3">
+        <span className="font-display text-xs font-bold text-[var(--lc-text)]">
+          Final Specs Amount
+        </span>
+        <span className="font-mono-tabular text-sm font-bold text-[var(--lc-text)] shrink-0">
+          {formatCurrency(costs.finalSpecsAmount)}
+        </span>
       </div>
     </div>
   );
@@ -482,81 +552,14 @@ export function MultiBrandComparisonView({
         </button>
 
         {detailsOpen && (
-          <div className="p-4 pt-2 border-t border-[var(--lc-border)] divide-y divide-[var(--lc-border)] space-y-4">
+          <div className="p-3 sm:p-4 border-t border-[var(--lc-border)] space-y-3">
             {entries.map((entry) => (
-              <div key={entry.columnId} className="pt-3 first:pt-1 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-display text-sm font-bold text-[var(--lc-text)]">
-                    {entry.displayLabel}
-                  </span>
-                  <span className="font-mono-tabular font-bold text-[var(--lc-text)]">
-                    {formatCurrency(entry.costs.finalSpecsAmount)}
-                  </span>
-                </div>
-
-                {entry.brand.description && (
-                  <p className="text-[var(--lc-text-subtle)]">{entry.brand.description}</p>
-                )}
-
-                <div className="flex items-center justify-between py-0.5">
-                  <span className="text-[var(--lc-text-muted)]">Base Lens Cost</span>
-                  <span className="font-mono-tabular font-semibold text-[var(--lc-text)]">
-                    {formatCurrency(entry.costs.baseCost)}
-                  </span>
-                </div>
-
-                {entry.costs.appliedCoatings.map((c) => (
-                  <div
-                    key={`${c.categoryId}-${c.variationId ?? 'manual'}`}
-                    className="flex items-center justify-between gap-2 py-0.5"
-                  >
-                    <span className="text-[var(--lc-text-muted)]">
-                      {c.categoryTitle}
-                      {c.variationTitle && !c.isManualLegacy ? ` — ${c.variationTitle}` : ''}
-                      {c.isManualLegacy && (
-                        <span className="ml-1.5 inline-block px-1.5 py-0.5 rounded bg-[var(--lc-surface-alt)] border border-[var(--lc-border)] text-[10px] font-medium text-[var(--lc-text-subtle)]">
-                          Manual Price
-                        </span>
-                      )}
-                    </span>
-                    <span className="font-mono-tabular font-semibold text-[var(--lc-text)] shrink-0">
-                      {c.price === 0 ? '₹0 (Included)' : formatCurrency(c.price)}
-                    </span>
-                  </div>
-                ))}
-
-                {entry.costs.others > 0 && (
-                  <div className="flex items-center justify-between py-0.5">
-                    <span className="text-[var(--lc-text-muted)]">Additional Charges (OTHERS)</span>
-                    <span className="font-mono-tabular font-semibold text-[var(--lc-text)]">
-                      {formatCurrency(entry.costs.others)}
-                    </span>
-                  </div>
-                )}
-
-                <div className="pt-1 border-t border-[var(--lc-border)] grid grid-cols-3 gap-2 text-[11px]">
-                  <div>
-                    <span className="text-[var(--lc-text-subtle)]">Lens: </span>
-                    <span className="font-mono-tabular font-semibold text-[var(--lc-text)]">
-                      {formatCurrency(entry.costs.lensCost)}
-                    </span>
-                  </div>
-                  <div className="text-center">
-                    <span className="text-[var(--lc-text-subtle)]">Frame: </span>
-                    <span className="font-mono-tabular font-semibold text-[var(--lc-text)]">
-                      {formatCurrency(entry.costs.frameCost)}
-                    </span>
-                  </div>
-                  <div className="text-right">
-                    <span className="text-[var(--lc-text-subtle)]">Discount: </span>
-                    <span className="font-mono-tabular font-semibold text-[var(--lc-text)]">
-                      {entry.costs.discountAmount > 0
-                        ? `−${formatCurrency(entry.costs.discountAmount)}`
-                        : '₹0'}
-                    </span>
-                  </div>
-                </div>
-              </div>
+              <DetailedBrandBreakdownCard
+                key={entry.columnId}
+                brandName={entry.displayLabel}
+                brandDescription={entry.brand.description}
+                costs={entry.costs}
+              />
             ))}
           </div>
         )}

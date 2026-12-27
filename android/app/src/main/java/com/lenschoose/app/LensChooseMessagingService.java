@@ -10,7 +10,6 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
-import android.widget.RemoteViews;
 import androidx.annotation.NonNull;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
@@ -114,25 +113,7 @@ public class LensChooseMessagingService extends MessagingService {
             builder.setLargeIcon(largeIcon);
         }
 
-        // DecoratedCustomViewStyle preserves the native header (LensChoose + small eye icon)
-        // while rendering the full-colour Krishna Eye Care logo on Xiaomi/MIUI and Android 8+ tablets
-        // where BigTextStyle suppresses setLargeIcon().
-        try {
-            RemoteViews collapsedView = new RemoteViews(getPackageName(), R.layout.notification_krishna_collapsed);
-            collapsedView.setTextViewText(R.id.notif_title, title);
-            collapsedView.setTextViewText(R.id.notif_body, body);
-
-            RemoteViews expandedView = new RemoteViews(getPackageName(), R.layout.notification_krishna_expanded);
-            expandedView.setTextViewText(R.id.notif_title_expanded, title);
-            expandedView.setTextViewText(R.id.notif_body_expanded, body);
-
-            builder
-                .setCustomContentView(collapsedView)
-                .setCustomBigContentView(expandedView)
-                .setStyle(new NotificationCompat.DecoratedCustomViewStyle());
-        } catch (Exception ignored) {
-            builder.setStyle(new NotificationCompat.BigTextStyle().bigText(body));
-        }
+        builder.setStyle(new NotificationCompat.BigTextStyle().bigText(body));
 
         NotificationManagerCompat.from(this).notify(notificationId, builder.build());
     }
