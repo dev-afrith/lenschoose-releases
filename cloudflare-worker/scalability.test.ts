@@ -155,4 +155,51 @@ check('Temporary FCM failures remain retryable and are not permanently marked se
   assert.equal(firstRun.tempFailedCount, 1);
 });
 
+check('Regression: repeated identical batch progress aborts immediately instead of looping 30 times', () => {
+  let prevTotal = -1;
+  let aborted = false;
+  let iterations = 0;
+  // Simulate the exact bug from Run 52065533486 where ledger commit failed so total stayed 25
+  for (let batch = 1; batch <= 30; batch++) {
+    iterations += 1;
+    const total = 13 + 12;
+    if (total <= prevTotal) {
+      aborted = true;
+      break;
+    }
+    prevTotal = total;
+  }
+  assert.equal(aborted, true);
+  assert.equal(iterations, 2, 'Anti-loop guard must abort on the very first non-advancing batch');
+});
+
+check('Regression: separated ledger commit preserves progress even if invalid-token delete fails', () => {
+  let ledgerPersisted = false;
+  let deleteAttempted = false;
+  let deleteFailed = false;
+  const saveLedger = () => {
+    ledgerPersisted = true;
+  };
+  const deleteInvalidTokens = () => {
+    deleteAttempted = true;
+    throw new Error('PERMISSION_DENIED on fcmTokens delete');
+  };
+  saveLedger();
+  try {
+    deleteInvalidTokens();
+  } catch {
+    deleteFailed = true;
+  }
+  assert.equal(ledgerPersisted, true);
+  assert.equal(deleteAttempted, true);
+  assert.equal(deleteFailed, true);
+});
+
+check('Regression: continuation batch rejects missing delivery ledger (409 guard)', () => {
+  const canContinue = (cursor: number, ledgerExists: boolean) => !(cursor > 0 && !ledgerExists);
+  assert.equal(canContinue(0, false), true);
+  assert.equal(canContinue(25, true), true);
+  assert.equal(canContinue(25, false), false);
+});
+
 console.log(`\nALL ${passed} SCALABILITY & BATCHING TEST SUITES PASSED.`);

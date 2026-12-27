@@ -400,11 +400,16 @@ async function firestoreCommit(env: Env, accessToken: string, writes: unknown[])
     body: JSON.stringify({ writes }),
   });
   if (!res.ok) {
-    if (res.status === 400 || res.status === 409) {
-      throw new Error('conditional write conflict');
-    }
     const errText = await res.text().catch(() => '');
-    const names = (writes as { update?: { name?: string } }[]).map((w) => w?.update?.name || '?').join(', ');
+    const names = (writes as { update?: { name?: string }; delete?: string }[])
+      .map((w) => w?.update?.name || w?.delete || '?')
+      .join(', ');
+    if (
+      res.status === 409 ||
+      (res.status === 400 && /ALREADY_EXISTS|FAILED_PRECONDITION|already exists/i.test(errText))
+    ) {
+      throw new Error(`conditional write conflict (${res.status}) for [${names}]`);
+    }
     throw new Error(`Firestore commit failed (${res.status}) for [${names}]: ${errText}`);
   }
 }
