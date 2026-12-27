@@ -297,6 +297,8 @@ export function NotificationProvider({
             platform: Capacitor.getPlatform(),
             appVersionCode: __APP_BUILD__,
             appVersionName: __APP_VERSION__,
+            invalid: false,
+            invalidatedAt: null,
             updatedAt: serverTimestamp(),
           },
           { merge: true },

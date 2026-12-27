@@ -884,6 +884,7 @@ async function firestoreListAllFcmTokens(
   const rows = (await res.json()) as Array<{
     document?: {
       name: string;
+      updateTime?: string;
       fields?: {
         token?: { stringValue?: string };
         uid?: { stringValue?: string };
@@ -909,7 +910,7 @@ async function firestoreListAllFcmTokens(
       ? Number(doc.fields.appVersionCode.integerValue)
       : undefined;
     const list = byUid.get(uid) ?? [];
-    list.push({ uid, tokenId, token, appVersionCode });
+    list.push({ uid, tokenId, token, appVersionCode, updateTime: doc.updateTime });
     byUid.set(uid, list);
   }
   return byUid;
@@ -923,7 +924,7 @@ async function firestoreListAllFcmTokens(
 async function firestoreBatchDeleteInvalidTokens(
   env: Env,
   accessToken: string,
-  targets: Array<{ uid: string; tokenId: string }>,
+  targets: Array<{ uid: string; tokenId: string; updateTime?: string }>,
 ): Promise<void> {
   if (targets.length === 0) return;
   const nowIso = new Date().toISOString();
@@ -936,7 +937,7 @@ async function firestoreBatchDeleteInvalidTokens(
       },
     },
     updateMask: { fieldPaths: ['invalid', 'invalidatedAt'] },
-    currentDocument: { exists: true },
+    currentDocument: t.updateTime ? { updateTime: t.updateTime } : { exists: true },
   }));
   await firestoreCommit(env, accessToken, writes).catch((err) => {
     console.error('Failed to deactivate invalid FCM tokens', {
@@ -1640,7 +1641,7 @@ export default {
       let sentCount = 0;
       let failedCount = 0;
       let invalidTokenCount = 0;
-      const invalidDeletes: Array<{ uid: string; tokenId: string }> = [];
+      const invalidDeletes: Array<{ uid: string; tokenId: string; updateTime?: string }> = [];
 
       for (const t of plan.batch) {
         const key = shortTokenKey(t.token);
@@ -1663,7 +1664,7 @@ export default {
         } else if (outcome === 'invalid') {
           invalidKeys.add(key);
           invalidTokenCount++;
-          if (t.tokenId) invalidDeletes.push({ uid: t.uid, tokenId: t.tokenId });
+          if (t.tokenId) invalidDeletes.push({ uid: t.uid, tokenId: t.tokenId, updateTime: t.updateTime });
         } else {
           failedCount++;
         }

@@ -20,6 +20,7 @@ export interface BatchableToken {
   tokenId: string;
   token: string;
   appVersionCode?: number;
+  updateTime?: string;
 }
 
 export interface TokenBatchPlan<T extends BatchableToken = BatchableToken> {
