@@ -3,17 +3,23 @@ name: Notify New LensChoose Release
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: Published release tag (e.g. v1.1.12)
+        required: true
+        type: string
 
 jobs:
   notify-release:
-    if: ${{ !github.event.release.draft && !github.event.release.prerelease }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease) }}
     runs-on: ubuntu-latest
     steps:
       - name: Verify release assets and notify devices
         env:
           WORKER_URL: ${{ secrets.FCM_WORKER_URL }}
           RELEASE_TRIGGER_SECRET: ${{ secrets.RELEASE_TRIGGER_SECRET }}
-          TAG_NAME: ${{ github.event.release.tag_name }}
+          TAG_NAME: ${{ github.event.inputs.tag_name || github.event.release.tag_name }}
         run: |
           set -euo pipefail
           if [ -z "${WORKER_URL}" ] || [ -z "${RELEASE_TRIGGER_SECRET}" ]; then
