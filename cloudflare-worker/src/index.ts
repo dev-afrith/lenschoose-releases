@@ -838,11 +838,13 @@ async function firestoreListFcmTokens(
         token?: { stringValue?: string };
         uid?: { stringValue?: string };
         appVersionCode?: { integerValue?: string };
+        invalid?: { booleanValue?: boolean };
       };
     }[];
   };
   return (json.documents ?? [])
     .filter((d) => !d.fields?.uid?.stringValue || d.fields.uid.stringValue === uid)
+    .filter((d) => !d.fields?.invalid?.booleanValue)
     .map((d) => ({
       name: d.name,
       token: d.fields?.token?.stringValue || '',
@@ -886,6 +888,7 @@ async function firestoreListAllFcmTokens(
         token?: { stringValue?: string };
         uid?: { stringValue?: string };
         appVersionCode?: { integerValue?: string };
+        invalid?: { booleanValue?: boolean };
       };
     };
   }>;
@@ -899,6 +902,7 @@ async function firestoreListAllFcmTokens(
     const tokenId = match[2];
     const fieldUid = doc.fields?.uid?.stringValue;
     if (fieldUid && fieldUid !== uid) continue;
+    if (doc.fields?.invalid?.booleanValue) continue;
     const token = (doc.fields?.token?.stringValue || '').trim();
     if (!token) continue;
     const appVersionCode = doc.fields?.appVersionCode?.integerValue
@@ -912,7 +916,9 @@ async function firestoreListAllFcmTokens(
 }
 
 /**
- * Deletes multiple conclusively invalid FCM tokens in one batched Firestore commit.
+ * Soft-deactivates conclusively invalid FCM tokens in one batched Firestore commit.
+ * Uses `update` (not `delete`) because the Worker service account is least-privilege
+ * without `datastore.entities.delete` IAM permission.
  */
 async function firestoreBatchDeleteInvalidTokens(
   env: Env,
@@ -920,11 +926,20 @@ async function firestoreBatchDeleteInvalidTokens(
   targets: Array<{ uid: string; tokenId: string }>,
 ): Promise<void> {
   if (targets.length === 0) return;
+  const nowIso = new Date().toISOString();
   const writes = targets.map((t) => ({
-    delete: firestoreDocumentName(env, `users/${t.uid}/fcmTokens/${t.tokenId}`),
+    update: {
+      name: firestoreDocumentName(env, `users/${t.uid}/fcmTokens/${t.tokenId}`),
+      fields: {
+        invalid: { booleanValue: true },
+        invalidatedAt: { timestampValue: nowIso },
+      },
+    },
+    updateMask: { fieldPaths: ['invalid', 'invalidatedAt'] },
+    currentDocument: { exists: true },
   }));
   await firestoreCommit(env, accessToken, writes).catch((err) => {
-    console.error('Failed to batch-delete invalid FCM tokens', {
+    console.error('Failed to deactivate invalid FCM tokens', {
       count: targets.length,
       error: err instanceof Error ? err.message : String(err),
     });
