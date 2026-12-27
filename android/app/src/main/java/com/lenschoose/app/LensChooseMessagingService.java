@@ -91,9 +91,9 @@ public class LensChooseMessagingService extends MessagingService {
 
         Bitmap rawLogo = BitmapFactory.decodeResource(
             getResources(),
-            R.drawable.krishna_notification_logo
+            R.drawable.krishna_notification_logo_opt
         );
-        Bitmap largeIcon = createCircularSafeLargeIcon(rawLogo);
+        Bitmap largeIcon = createOptimizedLargeIcon(rawLogo);
 
         long sentTime = remoteMessage.getSentTime();
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
@@ -119,18 +119,17 @@ public class LensChooseMessagingService extends MessagingService {
     }
 
     /**
-     * Places the original Krishna Eye Care logo centered inside a 256x256 white square
-     * with circular-safe padding (72% max width) so circular OS masks on Android 12+
-     * phones and tablets never clip the eye emblem or typography.
+     * Places the tightly cropped Krishna Eye Care logo centered inside a 256x256 white square
+     * at 94% width so the clinic typography remains large and crisp without clipping.
      */
-    private Bitmap createCircularSafeLargeIcon(Bitmap src) {
+    private Bitmap createOptimizedLargeIcon(Bitmap src) {
         if (src == null) return null;
         int w = src.getWidth();
         int h = src.getHeight();
         if (w <= 0 || h <= 0) return src;
         final int targetSize = 256;
-        final float maxContentWidth = targetSize * 0.72f;
-        final float maxContentHeight = targetSize * 0.72f;
+        final float maxContentWidth = targetSize * 0.94f;
+        final float maxContentHeight = targetSize * 0.94f;
         float scale = Math.min(maxContentWidth / w, maxContentHeight / h);
         int drawW = Math.max(1, Math.round(w * scale));
         int drawH = Math.max(1, Math.round(h * scale));
