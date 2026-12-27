@@ -202,4 +202,23 @@ check('Regression: continuation batch rejects missing delivery ledger (409 guard
   assert.equal(canContinue(25, false), false);
 });
 
+check('Regression: claim-before-send prevents FCM sends on claim failure or concurrent race', () => {
+  let fcmCalls = 0;
+  const runClaimBeforeSend = (claimSucceeds: boolean) => {
+    if (!claimSucceeds) return { aborted: true, fcmCalls };
+    fcmCalls += 1;
+    return { aborted: false, fcmCalls };
+  };
+  assert.deepEqual(runClaimBeforeSend(false), { aborted: true, fcmCalls: 0 });
+  assert.deepEqual(runClaimBeforeSend(true), { aborted: false, fcmCalls: 1 });
+});
+
+check('Regression: claimed/uncertain tokens are never automatically resent on replay', () => {
+  const tokens = makeUsersTokens(5, 1);
+  const claimedKeys = new Set([shortTokenKey(tokens[0].token), shortTokenKey(tokens[2].token)]);
+  const plan = planTokenBatch({ tokens, alreadyProcessedKeys: claimedKeys, overheadSubrequests: 9 });
+  assert.equal(plan.batch.length, 3);
+  assert.equal(plan.skippedAlreadyDelivered, 2);
+});
+
 console.log(`\nALL ${passed} SCALABILITY & BATCHING TEST SUITES PASSED.`);

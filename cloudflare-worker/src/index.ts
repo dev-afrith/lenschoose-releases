@@ -368,7 +368,7 @@ async function firestoreGetDoc(
   env: Env,
   accessToken: string,
   docPath: string,
-): Promise<{ exists: boolean; fields?: Record<string, FirestoreValue> }> {
+): Promise<{ exists: boolean; updateTime?: string; fields?: Record<string, FirestoreValue> }> {
   const dbId = env.FIREBASE_DATABASE_ID || '(default)';
   const url = `https://firestore.googleapis.com/v1/projects/${env.FIREBASE_PROJECT_ID}/databases/${encodeURIComponent(dbId)}/documents/${docPath}`;
   const res = await fetchWithTransientRetry(url, {
@@ -380,8 +380,8 @@ async function firestoreGetDoc(
   if (!res.ok) {
     throw new Error(`Firestore read failed (${res.status}) for ${docPath}`);
   }
-  const json = (await res.json()) as { fields?: Record<string, FirestoreValue> };
-  return { exists: true, fields: json.fields };
+  const json = (await res.json()) as { updateTime?: string; fields?: Record<string, FirestoreValue> };
+  return { exists: true, updateTime: json.updateTime, fields: json.fields };
 }
 
 function firestoreDocumentName(env: Env, docPath: string): string {
@@ -1527,6 +1527,18 @@ export default {
         return jsonResponse({ error: 'Invalid release metadata' }, 400);
       }
 
+      // Permanent replay lock for already-sent v1.1.12 (versionCode 15) campaign
+      const BLOCKED_RELEASE_VERSION_CODES = new Set<number>([15]);
+      if (BLOCKED_RELEASE_VERSION_CODES.has(relBody.versionCode)) {
+        return jsonResponse(
+          {
+            ok: false,
+            error: `Release v${relBody.versionName} (versionCode ${relBody.versionCode}) notification campaign is permanently locked to prevent duplicate sends.`,
+          },
+          409,
+        );
+      }
+
       // Verify release is live & publicly downloadable via GitHub Releases CDN (avoids api.github.com shared-IP rate limits)
       const vjsonRes = await fetch(
         `https://github.com/dev-afrith/lenschoose-releases/releases/download/v${encodeURIComponent(relBody.versionName)}/version.json`,
@@ -1581,9 +1593,17 @@ export default {
             ?.arrayValue?.values ?? [];
         return new Set(values.map((v) => v.stringValue || '').filter(Boolean));
       };
+      const claimedKeys = readKeyArray('claimedKeys');
       const sentKeys = readKeyArray('sentKeys');
       const invalidKeys = readKeyArray('invalidKeys');
-      const alreadyProcessedKeys = new Set<string>([...sentKeys, ...invalidKeys]);
+      const uncertainKeys = readKeyArray('uncertainKeys');
+      // Never auto-resend any token that was already claimed, sent, invalid, or uncertain
+      const alreadyProcessedKeys = new Set<string>([
+        ...claimedKeys,
+        ...sentKeys,
+        ...invalidKeys,
+        ...uncertainKeys,
+      ]);
 
       const allowlistRaw = (env.RELEASE_NOTIFY_ALLOWED_UIDS || '').trim();
       const allowedUids = allowlistRaw
@@ -1633,10 +1653,71 @@ export default {
       const plan = planTokenBatch({
         tokens: eligibleTokens,
         alreadyProcessedKeys,
-        overheadSubrequests: 8,
+        overheadSubrequests: 9,
         maxTokensPerBatch: DEFAULT_MAX_TOKENS_PER_BATCH,
         cursor: 0,
       });
+
+      if (plan.batch.length === 0) {
+        return jsonResponse({
+          ok: true,
+          versionName: relBody.versionName,
+          versionCode: relBody.versionCode,
+          completed: true,
+          hasMore: false,
+          nextCursor: null,
+          batchSize: 0,
+          sentCount: 0,
+          invalidTokenCount: 0,
+          failedCount: 0,
+          totalSentCount: sentKeys.size,
+          totalInvalidCount: invalidKeys.size,
+          totalClaimedCount: claimedKeys.size,
+          skippedUserCount,
+          skippedVersionCount,
+          skippedAlreadyDelivered: plan.skippedAlreadyDelivered,
+          estimatedSubrequests: plan.estimatedSubrequests,
+        });
+      }
+
+      // CLAIM-BEFORE-SEND: atomically claim this batch in Firestore using updateTime precondition
+      // BEFORE issuing a single FCM send. If another worker claimed it concurrently or Firestore
+      // rejects the write, abort with ZERO FCM messages sent.
+      for (const t of plan.batch) {
+        claimedKeys.add(shortTokenKey(t.token));
+      }
+      const claimIso = new Date().toISOString();
+      try {
+        await firestoreCommit(env, accessToken, [
+          {
+            update: {
+              name: firestoreDocumentName(env, `releaseDeliveries/${ledgerId}`),
+              fields: {
+                versionName: { stringValue: relBody.versionName },
+                versionCode: { integerValue: String(relBody.versionCode) },
+                status: { stringValue: 'claimed' },
+                claimedKeys: { arrayValue: { values: [...claimedKeys].map((k) => ({ stringValue: k })) } },
+                sentKeys: { arrayValue: { values: [...sentKeys].map((k) => ({ stringValue: k })) } },
+                invalidKeys: { arrayValue: { values: [...invalidKeys].map((k) => ({ stringValue: k })) } },
+                uncertainKeys: { arrayValue: { values: [...uncertainKeys].map((k) => ({ stringValue: k })) } },
+                updatedAt: { timestampValue: claimIso },
+              },
+            },
+            currentDocument: ledgerSnap.exists && ledgerSnap.updateTime
+              ? { updateTime: ledgerSnap.updateTime }
+              : { exists: false },
+          },
+        ]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = msg.includes('conditional write conflict') ? 409 : 500;
+        console.error('Claim-before-send failed; zero FCM sends issued', { ledgerId, status, error: msg });
+        return jsonResponse({ ok: false, error: `Claim-before-send aborted: ${msg}` }, status);
+      }
+
+      // Stable per-release notificationId replaces duplicate notifications on Build <=12 (tag)
+      // and Build >=13 (LensChooseMessagingService dedupKey) without requiring an APK rebuild.
+      const releaseNotifId = `release_update_v${relBody.versionCode}`;
 
       let sentCount = 0;
       let failedCount = 0;
@@ -1652,6 +1733,7 @@ export default {
           title,
           bodyText,
           {
+            notificationId: releaseNotifId,
             type: 'app_update',
             versionCode: String(relBody.versionCode),
             versionName: relBody.versionName,
@@ -1666,13 +1748,14 @@ export default {
           invalidTokenCount++;
           if (t.tokenId) invalidDeletes.push({ uid: t.uid, tokenId: t.tokenId, updateTime: t.updateTime });
         } else {
+          // Keep in claimedKeys + uncertainKeys so ambiguous outcomes are NEVER auto-resent
+          uncertainKeys.add(key);
           failedCount++;
         }
       }
 
       const nowIso = new Date().toISOString();
-      // 1. Persist durable ledger FIRST — never couple with best-effort token deletes,
-      // and FAIL LOUDLY (HTTP 500) so the workflow stops immediately instead of looping.
+      // 1. Persist durable outcome ledger separately from best-effort token deactivation.
       try {
         await firestoreCommit(env, accessToken, [
           {
@@ -1682,10 +1765,13 @@ export default {
                 versionName: { stringValue: relBody.versionName },
                 versionCode: { integerValue: String(relBody.versionCode) },
                 status: { stringValue: plan.hasMore ? 'in_progress' : 'completed' },
+                claimedKeys: { arrayValue: { values: [...claimedKeys].map((k) => ({ stringValue: k })) } },
                 sentKeys: { arrayValue: { values: [...sentKeys].map((k) => ({ stringValue: k })) } },
                 invalidKeys: { arrayValue: { values: [...invalidKeys].map((k) => ({ stringValue: k })) } },
+                uncertainKeys: { arrayValue: { values: [...uncertainKeys].map((k) => ({ stringValue: k })) } },
                 totalSentCount: { integerValue: String(sentKeys.size) },
                 totalInvalidCount: { integerValue: String(invalidKeys.size) },
+                totalUncertainCount: { integerValue: String(uncertainKeys.size) },
                 skippedUserCount: { integerValue: String(skippedUserCount) },
                 skippedVersionCount: { integerValue: String(skippedVersionCount) },
                 updatedAt: { timestampValue: nowIso },
@@ -1695,7 +1781,7 @@ export default {
         ]);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error('Failed to persist release ledger', { ledgerId, error: msg });
+        console.error('Failed to finalize release ledger after claim+send (tokens stay claimed)', { ledgerId, error: msg });
         return jsonResponse({ ok: false, error: `Failed to persist release ledger: ${msg}` }, 500);
       }
 
