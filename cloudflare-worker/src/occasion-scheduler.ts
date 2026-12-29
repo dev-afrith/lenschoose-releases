@@ -41,6 +41,7 @@ export interface UserFcmToken {
   tokenId: string;
   token: string;
   appVersionCode?: number;
+  updateTime?: string;
 }
 
 export interface OccasionSweepDeps {
@@ -63,6 +64,7 @@ export interface OccasionSweepDeps {
     token: string;
     uid?: string;
     tokenId?: string;
+    updateTime?: string;
     title: string;
     body: string;
     notificationId: string;
@@ -120,7 +122,9 @@ export async function runOccasionNotificationSweep(params: {
   annualMap?: Record<number, AnnualOccasionDate[]>;
   dryRun?: boolean;
   maxTransientRetries?: number;
+  maxTotalTransientRetries?: number;
   overrideIstDate?: string;
+  now?: () => number;
 }): Promise<OccasionSweepResult> {
   const {
     scheduledTimeMs,
@@ -128,7 +132,9 @@ export async function runOccasionNotificationSweep(params: {
     annualMap,
     dryRun = false,
     maxTransientRetries = 1,
+    maxTotalTransientRetries = 5,
     overrideIstDate,
+    now = () => Date.now(),
   } = params;
 
   const istDate = overrideIstDate || getIstDateString(scheduledTimeMs);
@@ -229,11 +235,13 @@ export async function runOccasionNotificationSweep(params: {
     stats.uniqueTokenCount = targetTokens.length;
 
     if (!dryRun) {
+      let totalTransientRetries = 0;
       for (const target of targetTokens) {
         let outcome = await deps.sendFcm({
           token: target.token,
           uid: target.uid,
           tokenId: target.tokenId,
+          updateTime: target.updateTime,
           title: occasion.title,
           body: occasion.message,
           notificationId: occasion.notificationId,
@@ -242,14 +250,21 @@ export async function runOccasionNotificationSweep(params: {
           ttlSeconds: OCCASION_FCM_TTL_SECONDS,
         });
 
-        // Retry ONLY confirmed transient failures — NEVER retry ambiguous outcomes
+        // Retry ONLY confirmed transient failures within per-token and per-sweep budgets.
+        // NEVER retry ambiguous outcomes to prevent duplicate pushes.
         let attempt = 0;
-        while (outcome === 'transient' && attempt < maxTransientRetries) {
+        while (
+          outcome === 'transient' &&
+          attempt < maxTransientRetries &&
+          totalTransientRetries < maxTotalTransientRetries
+        ) {
           attempt += 1;
+          totalTransientRetries += 1;
           outcome = await deps.sendFcm({
             token: target.token,
             uid: target.uid,
             tokenId: target.tokenId,
+            updateTime: target.updateTime,
             title: occasion.title,
             body: occasion.message,
             notificationId: occasion.notificationId,
@@ -265,7 +280,8 @@ export async function runOccasionNotificationSweep(params: {
         else stats.ambiguousCount += 1;
       }
 
-      await deps.finalizeDeliveryLedger(occasion.notificationId, stats, nowIso);
+      const completedIso = new Date(now()).toISOString();
+      await deps.finalizeDeliveryLedger(occasion.notificationId, stats, completedIso);
     }
 
     result.deliveries.push(stats);
@@ -368,7 +384,8 @@ export function isDeviceEligibleForUpdate(
 
 /**
  * Classifies an FCM HTTP v1 response without treating generic payload
- * INVALID_ARGUMENT errors as permanently invalid registration tokens.
+ * INVALID_ARGUMENT errors or unrelated 404 responses as permanently invalid
+ * registration tokens.
  */
 export function classifyFcmErrorOutcome(
   status: number,
@@ -376,15 +393,52 @@ export function classifyFcmErrorOutcome(
   errorMessage: string,
 ): 'sent' | 'invalid' | 'error' {
   if (status >= 200 && status < 300) return 'sent';
-  if (status === 404 || errorCode === 'UNREGISTERED') return 'invalid';
+  const normalizedCode = (errorCode || '').trim().toUpperCase();
+  const message = errorMessage || '';
+  if (normalizedCode === 'UNREGISTERED') return 'invalid';
+  if (
+    status === 404 &&
+    normalizedCode === 'NOT_FOUND' &&
+    /requested entity was not found|registration\s+token/i.test(message)
+  ) {
+    return 'invalid';
+  }
   if (
     status === 400 &&
-    errorCode === 'INVALID_ARGUMENT' &&
-    /registration\s+token/i.test(errorMessage)
+    normalizedCode === 'INVALID_ARGUMENT' &&
+    /registration\s+token/i.test(message)
   ) {
     return 'invalid';
   }
   return 'error';
+}
+
+/**
+ * Full FCM HTTP v1 outcome classification distinguishing:
+ * - `sent`: HTTP 2xx accepted by FCM.
+ * - `invalid`: conclusively invalid/unregistered registration token.
+ * - `transient`: safely retryable FCM throttling/unavailability (429/503).
+ * - `ambiguous`: timeouts/5xx/config/payload errors that must NOT be blindly retried
+ *   and must NOT deactivate registration tokens.
+ */
+export function classifyFcmDeliveryOutcome(
+  status: number,
+  errorCode: string,
+  errorMessage: string,
+): FcmDeliveryOutcome {
+  const base = classifyFcmErrorOutcome(status, errorCode, errorMessage);
+  if (base === 'sent' || base === 'invalid') return base;
+  const normalizedCode = (errorCode || '').trim().toUpperCase();
+  if (
+    status === 429 ||
+    status === 503 ||
+    normalizedCode === 'QUOTA_EXCEEDED' ||
+    normalizedCode === 'RESOURCE_EXHAUSTED' ||
+    normalizedCode === 'UNAVAILABLE'
+  ) {
+    return 'transient';
+  }
+  return 'ambiguous';
 }
 
 /**
